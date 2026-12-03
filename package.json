@@ -1,0 +1,9 @@
+{
+  "name": "nav-test-desk-dev",
+  "version": "1.0.1",
+  "private": true,
+  "devDependencies": {
+    "lucide": "^0.468.0",
+    "playwright": "^1.56.0"
+  }
+}

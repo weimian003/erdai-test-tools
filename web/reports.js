@@ -1,0 +1,104 @@
+"use strict";
+const reportStates = { queued: "准备脚本", running: "测试运行中", collecting: "下载结果中", completed: "已保存到本机", partial: "结果可能不完整", failed: "结果收集失败", cancelled: "已取消", stopped: "已停止", unknown: "远端状态未确认" };
+let reportSignature = "";
+function selectedReport() { return state.reports.find((report) => report.id === state.reportId); }
+function durationMode() {
+  const timer = $("script-duration-mode").value === "timer";
+  $("script-duration-field").hidden = !timer;
+  if (timer && Number($("script_duration").value) <= 0) $("script_duration").value = 300;
+}
+function renderReportControls() {
+  const report = selectedReport(); const count = report?.images?.length || 0;
+  const online = state.connection.status === "connected";
+  const scriptName = state.scripts.find((script) => script.id === $("script-choice").value)?.name;
+  const job = state.jobs.find((job) => job.kind === "script" && job.name === scriptName && active(job));
+  $("run-script").disabled = !state.ready || !online || !scriptName || !!job || state.actions.has("run-script");
+  $("stop-script").disabled = !canStop(job) || state.actions.has("stop-script");
+  $("stop-script").title = job?.status === "stopping" ? job.execution_status ? "正在取消结果下载" : "等待脚本保存结果" : job?.status === "collecting" ? "取消结果下载" : "停止脚本并收集结果";
+  $("report-run").disabled = !state.reports.length;
+  $("report-page").disabled = !count;
+  $("report-prev").disabled = !count || state.reportPage <= 0;
+  $("report-next").disabled = !count || state.reportPage >= count - 1;
+  $("retry-report").disabled = !state.ready || !online || !report?.execution_status || state.jobs.some((job) => job.report_id === state.reportId && active(job)) || state.actions.has("retry-report");
+  $("open-report-folder").disabled = !report || !["completed", "partial"].includes(report.status);
+  $("open-report-image").disabled = !count || $("report-image").hidden;
+  ["report-zoom-in", "report-zoom-out", "report-fit"].forEach((id) => { $(id).disabled = !count || $("report-image").hidden; });
+  $("open-results-root").disabled = !state.ready;
+}
+function renderReports(force = false) {
+  const signature = JSON.stringify([state.reports, state.reportId, state.reportPage]);
+  if (!force && signature === reportSignature) return;
+  reportSignature = signature;
+  if (!state.reportId || !state.reports.some((report) => report.id === state.reportId)) state.reportId = state.reports[0]?.id || null;
+  $("report-count").textContent = state.reports.length;
+  $("report-run").innerHTML = state.reports.length ? state.reports.map((report) => `<option value="${esc(report.id)}">${esc(new Date(report.time).toLocaleString("zh-CN", { hour12: false }))} · ${esc(report.name)} · ${report.images?.length || 0} 张 · ${reportStates[report.status] || esc(report.status)}</option>`).join("") : "<option>暂无结果</option>";
+  if (state.reportId) $("report-run").value = state.reportId;
+  const report = selectedReport(); const images = report?.images || [];
+  state.reportPage = Math.min(state.reportPage, Math.max(0, images.length - 1));
+  $("report-page").innerHTML = images.length ? images.map((path, index) => `<option value="${index}">${index + 1} / ${images.length} · ${esc(path.split("/").pop())}</option>`).join("") : "<option>暂无图片</option>";
+  if (images.length) $("report-page").value = state.reportPage;
+  $("report-state").textContent = report ? `${reportStates[report.status] || report.status}${report.error ? " · " + report.error : ""}` : "";
+  $("report-state").classList.toggle("error", !!report?.error);
+  if (images.length) {
+    const key = `${report.id}:${report.local_dir}:${images[state.reportPage]}`;
+    if (key !== state.reportImageKey) loadReportImage(key);
+  } else {
+    state.reportImageKey = ""; state.reportLoadToken += 1;
+    $("report-image").hidden = true; $("report-empty").hidden = false;
+    $("report-image-path").textContent = "";
+    $("report-empty-text").textContent = !report ? "暂无图片结果" : ["queued", "running", "collecting"].includes(report.status) ? reportStates[report.status] : report.error ? "本次结果尚未下载完成" : "本次未生成图片";
+  }
+  renderReportControls();
+}
+async function loadReportImage(key) {
+  const reportId = state.reportId; const page = state.reportPage; const token = ++state.reportLoadToken;
+  state.reportImageKey = key;
+  $("report-image").hidden = true; $("report-empty").hidden = false; $("report-empty-text").textContent = "正在读取本地图片…";
+  $("report-image-path").textContent = "";
+  try {
+    const result = await api("report_image", reportId, page);
+    if (token !== state.reportLoadToken || reportId !== state.reportId || page !== state.reportPage) return;
+    $("report-image").src = result.data;
+    $("report-image").hidden = false; $("report-empty").hidden = true;
+    $("report-image-path").textContent = `${result.path} · ${result.dimensions[0]}×${result.dimensions[1]}`;
+    zoomReport(100);
+  } catch (error) {
+    if (token !== state.reportLoadToken) return;
+    $("report-empty-text").textContent = error.message;
+    toast(error.message, true);
+  }
+  renderReportControls();
+}
+function zoomReport(zoom) {
+  state.reportZoom = Math.max(25, Math.min(250, zoom));
+  $("report-image").style.width = state.reportZoom + "%";
+  $("report-zoom-label").textContent = state.reportZoom + "%";
+}
+function selectReportPage(page) { state.reportPage = page; renderReports(true); }
+window.addEventListener("DOMContentLoaded", () => {
+  $("script-duration-mode").addEventListener("change", durationMode);
+  $("script-choice").addEventListener("change", renderReportControls);
+  bind("run-script", async () => {
+    const job = await api("run_script", $("script-choice").value, values());
+    state.reportId = job.report_id; state.reportPage = 0;
+    toast("脚本测试已发起"); await poll();
+  });
+  bind("stop-script", async () => {
+    const name = state.scripts.find((script) => script.id === $("script-choice").value)?.name;
+    const job = state.jobs.find((job) => job.kind === "script" && job.name === name && active(job));
+    if (job) await stopJob(job.id);
+  });
+  $("report-run").addEventListener("change", () => { state.reportId = $("report-run").value; state.reportPage = 0; renderReports(true); });
+  $("report-page").addEventListener("change", () => selectReportPage(Number($("report-page").value)));
+  bind("report-prev", () => selectReportPage(state.reportPage - 1));
+  bind("report-next", () => selectReportPage(state.reportPage + 1));
+  bind("report-zoom-out", () => zoomReport(state.reportZoom - 25));
+  bind("report-zoom-in", () => zoomReport(state.reportZoom + 25));
+  bind("report-fit", () => zoomReport(100));
+  bind("retry-report", async () => { await api("retry_report", state.reportId); await poll(); });
+  bind("open-report-folder", () => api("open_report_folder", state.reportId));
+  bind("open-report-image", () => api("open_report_image", state.reportId, state.reportPage));
+  bind("open-results-root", () => api("open_local", "results"));
+  bind("choose-results", async () => { const paths = await choose("folder"); if (paths.length) $("local_results").value = paths[0]; });
+  $("report-image").addEventListener("error", () => { $("report-image").hidden = true; $("report-empty").hidden = false; $("report-empty-text").textContent = "图片加载失败"; renderReportControls(); });
+});

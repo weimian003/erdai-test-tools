@@ -1,0 +1,1 @@
+"""Windows navigation test console."""

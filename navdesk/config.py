@@ -1,0 +1,144 @@
+import copy
+import json
+import math
+import os
+import re
+import shlex
+import tempfile
+from pathlib import Path
+
+
+DEFAULTS = {
+    "host": "", "port": 22, "username": "langyi", "auth": "password",
+    "private_key": "", "environment": "source /opt/ros/jazzy/setup.bash\nsource /opt/topo_graph_ws/install/setup.bash",
+    "domain_id": "", "label": "a2_nav", "remote_output": "/home/langyi/nmpcc_test_runs",
+    "remote_scripts": "/home/langyi/nav_test_tools", "obfuscated": True, "record_cloud": True,
+    "local_output": str(Path.home() / "Videos" / "NavTestDesk"), "fps": 30, "all_screens": False,
+    "screen_resolution": "1080p", "screen_encoder": "auto", "screen_quality": "balanced", "screen_audio": False, "screen_cursor": True,
+    "local_results": str(Path.home() / "Documents" / "NavTestDesk" / "Reports"), "script_duration": 0,
+    "sync_screen": True,
+    "presets": [
+        {"id": "topics", "name": "查看 ROS 话题", "command": "ros2 topic list", "environment": True},
+        {"id": "nodes", "name": "查看 ROS 节点", "command": "ros2 node list", "environment": True},
+        {"id": "disk", "name": "磁盘使用情况", "command": "df -h", "environment": False},
+        {"id": "navigation", "name": "导航到点精度", "command": "python3 -u {scripts}/navigation/goal_accuracy_test.py --output-dir {output}/metrics", "environment": True},
+        {"id": "cruise_goal", "name": "巡航到点精度", "command": "bash {scripts}/cruise/goal_accuracy.sh --output-dir {output}/metrics", "environment": True},
+        {"id": "cruise_path", "name": "巡航路线偏离", "command": "bash {scripts}/cruise/path_deviation.sh --output-dir {output}/metrics", "environment": True},
+    ],
+}
+
+
+def atomic_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".settings-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+class Settings:
+    def __init__(self, directory=None):
+        self.directory = Path(directory or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "NavTestDesk")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.path = self.directory / "settings.json"
+        self.warning = ""
+        self.value = copy.deepcopy(DEFAULTS)
+        if self.path.exists():
+            try:
+                self.value = self.validated(json.loads(self.path.read_text(encoding="utf-8")))
+            except (ValueError, TypeError, OSError) as error:
+                self.warning = f"配置读取失败，已使用默认值；原文件未覆盖：{error}"
+
+    def validated(self, values):
+        if not isinstance(values, dict):
+            raise ValueError("配置必须是 JSON 对象")
+        merged = copy.deepcopy(self.value)
+        for key in DEFAULTS:
+            if key in values:
+                merged[key] = values[key]
+        for key in ("host", "username", "private_key", "environment", "domain_id", "label", "remote_output", "remote_scripts", "local_output", "local_results"):
+            if not isinstance(merged[key], str):
+                raise ValueError(f"{key} 必须是文本")
+        merged["port"] = int(merged["port"])
+        merged["fps"] = int(merged["fps"])
+        merged["script_duration"] = float(merged["script_duration"])
+        if not math.isfinite(merged["script_duration"]) or merged["script_duration"] < 0:
+            raise ValueError("脚本测试时长必须是非负有限秒数")
+        if not merged["local_results"].strip():
+            raise ValueError("请选择本地结果保存目录")
+        if not 1 <= merged["port"] <= 65535:
+            raise ValueError("SSH 端口必须在 1 到 65535 之间")
+        if not 1 <= merged["fps"] <= 60:
+            raise ValueError("录屏帧率必须在 1 到 60 之间")
+        if merged["screen_resolution"] not in ("original", "1080p", "720p"):
+            raise ValueError("录屏分辨率必须是原始、1080p 或 720p")
+        if merged["screen_encoder"] not in ("auto", "software"):
+            raise ValueError("录屏编码模式必须是自动或软件编码")
+        if merged["screen_quality"] not in ("compact", "balanced", "high"):
+            raise ValueError("录屏画质必须是省空间、均衡或高画质")
+        if merged["auth"] not in ("password", "key", "agent"):
+            raise ValueError("不支持的认证方式")
+        if merged["domain_id"] and (not merged["domain_id"].isdigit() or not 0 <= int(merged["domain_id"]) <= 232):
+            raise ValueError("ROS_DOMAIN_ID 必须是 0 到 232，或留空")
+        for key in ("obfuscated", "record_cloud", "all_screens", "sync_screen", "screen_audio", "screen_cursor"):
+            if not isinstance(merged[key], bool):
+                raise ValueError(f"{key} 必须是布尔值")
+        if not isinstance(merged["presets"], list) or len(merged["presets"]) > 100:
+            raise ValueError("最多保存 100 个快捷命令")
+        presets = []
+        for item in merged["presets"]:
+            if not isinstance(item, dict) or not all(isinstance(item.get(key), str) and item[key].strip() for key in ("id", "name", "command")):
+                raise ValueError("快捷命令需要编号、名称和命令")
+            presets.append({key: item[key] for key in ("id", "name", "command") } | {"environment": bool(item.get("environment", True))})
+        if len({item["id"] for item in presets}) != len(presets):
+            raise ValueError("快捷命令编号不能重复")
+        merged["presets"] = presets
+        return merged
+
+    def save(self, values):
+        merged = self.validated(values)
+        atomic_json(self.path, merged)
+        self.value = merged
+        self.warning = ""
+        return copy.deepcopy(merged)
+
+
+def remote_path(value):
+    if not isinstance(value, str) or not value.startswith("/") or "\x00" in value or "\n" in value or "\r" in value:
+        raise ValueError("远端路径必须是绝对路径，且不能包含换行或空字符")
+    return value.rstrip("/") or "/"
+
+
+def recorder_command(settings):
+    label = settings["label"].strip()
+    if not label or len(label) > 100 or not re.fullmatch(r"[A-Za-z0-9_.-]+", label):
+        raise ValueError("录制标签只能包含字母、数字、下划线、点或短横线，最多 100 个字符")
+    command = ["ros2", "run", "nav2_test_recorder", "record_nav2_test.sh", "--label", label,
+               "--output-dir", remote_path(settings["remote_output"])]
+    if settings["obfuscated"]:
+        command.append("--obfuscated-topics")
+    command.extend(["--record-cloud", "true" if settings["record_cloud"] else "false"])
+    return shlex.join(command)
+
+
+def shell_command(command, settings, use_environment=True):
+    if not isinstance(command, str) or not command.strip() or "\x00" in command:
+        raise ValueError("命令不能为空或包含空字符")
+    lines = ["set -e"]
+    if use_environment:
+        lines.append(settings["environment"])
+        if settings["domain_id"]:
+            lines.append("export ROS_DOMAIN_ID=" + shlex.quote(settings["domain_id"]))
+    lines.append(command)
+    return "bash -lc " + shlex.quote("\n".join(lines))
+
+
+def preset_command(preset, settings):
+    command = preset["command"]
+    for token, key in (("{scripts}", "remote_scripts"), ("{output}", "remote_output")):
+        command = command.replace(token, shlex.quote(remote_path(settings[key])))
+    return command
