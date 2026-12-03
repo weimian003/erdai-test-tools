@@ -21,7 +21,7 @@ V1.0.1 修复重复点击停止或收尾时退出软件会再次发送 Ctrl+C �
 ### 1. 安装并启动
 
 - **安装版（推荐）**：从本仓库的 Releases 下载并双击 `ErDaiTestTools-1.0.1-Setup.exe`，安装后从桌面或开始菜单打开“二代测试工具”。安装包包含程序依赖、测试脚本和 WebView2 离线安装器，不需要另外安装 Python 或 FFmpeg。升级前应关闭正在运行的工具。
-- **便携版**：电脑已安装 WebView2 时，从 Releases 下载并双击 `二代测试工具.exe`。源码目录中的 `启动工具.cmd` 会优先启动本机构建的 EXE；没有 EXE 时尝试源码运行，需要先准备源码环境。
+
 
 安装包和 EXE 不放入源码提交；下载源码并不等于下载已构建的软件。
 
@@ -37,7 +37,7 @@ V1.0.1 修复重复点击停止或收尾时退出软件会再次发送 Ctrl+C �
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-source /opt/topo_graph_ws/install/setup.bash
+source /opt/nerva_nav/install/setup.bash
 ```
 
 机器人需已具备对应的 ROS 2 / 导航环境。导航录制要求已安装并能执行 `nav2_test_recorder`；脚本测试要求具备脚本依赖，如 Python 3、matplotlib。工具不会安装或修改机器人上的 ROS 和系统依赖。可先在“快捷命令”中运行“查看 ROS 话题”检查环境；ROS_DOMAIN_ID 留空使用已加载环境，填写时应与导航服务一致。
