@@ -17,6 +17,8 @@ DEFAULTS = {
     "screen_resolution": "1080p", "screen_encoder": "auto", "screen_quality": "balanced", "screen_audio": False, "screen_cursor": True,
     "local_results": str(Path.home() / "Documents" / "NavTestDesk" / "Reports"), "script_duration": 0,
     "sync_screen": True,
+    "monitor_interval": 1.0, "monitor_duration": 0.0, "monitor_processes": True,
+    "monitor_cpu_high": 80.0, "monitor_memory_high": 85.0, "monitor_rss_jump": 128.0,
     "presets": [
         {"id": "topics", "name": "查看 ROS 话题", "command": "ros2 topic list", "environment": True},
         {"id": "nodes", "name": "查看 ROS 节点", "command": "ros2 node list", "environment": True},
@@ -66,6 +68,14 @@ class Settings:
         merged["port"] = int(merged["port"])
         merged["fps"] = int(merged["fps"])
         merged["script_duration"] = float(merged["script_duration"])
+        for key in ("monitor_interval", "monitor_duration", "monitor_cpu_high", "monitor_memory_high", "monitor_rss_jump"):
+            merged[key] = float(merged[key])
+            if not math.isfinite(merged[key]):
+                raise ValueError("资源监控参数必须是有限数值")
+        if not .2 <= merged["monitor_interval"] <= 60 or merged["monitor_duration"] < 0:
+            raise ValueError("资源采样间隔须在 0.2 到 60 秒，监控时长须为非负秒数")
+        if any(not 0 < merged[key] <= 100 for key in ("monitor_cpu_high", "monitor_memory_high")) or merged["monitor_rss_jump"] <= 0:
+            raise ValueError("CPU/RAM 阈值须在 0 到 100 之间，RSS 增长阈值须大于零")
         if not math.isfinite(merged["script_duration"]) or merged["script_duration"] < 0:
             raise ValueError("脚本测试时长必须是非负有限秒数")
         if not merged["local_results"].strip():
@@ -84,7 +94,7 @@ class Settings:
             raise ValueError("不支持的认证方式")
         if merged["domain_id"] and (not merged["domain_id"].isdigit() or not 0 <= int(merged["domain_id"]) <= 232):
             raise ValueError("ROS_DOMAIN_ID 必须是 0 到 232，或留空")
-        for key in ("obfuscated", "record_cloud", "all_screens", "sync_screen", "screen_audio", "screen_cursor"):
+        for key in ("obfuscated", "record_cloud", "all_screens", "sync_screen", "screen_audio", "screen_cursor", "monitor_processes"):
             if not isinstance(merged[key], bool):
                 raise ValueError(f"{key} 必须是布尔值")
         if not isinstance(merged["presets"], list) or len(merged["presets"]) > 100:

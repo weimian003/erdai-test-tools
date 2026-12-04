@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>二代测试工具 · 快捷挂件</title>
+  <link rel="icon" href="assets/app-icon.ico">
+  <link rel="stylesheet" href="widget.css">
+  <script defer src="vendor/lucide.js"></script>
+  <script defer src="widget.js"></script>
+</head>
+<body>
+  <header>
+    <div class="widget-brand pywebview-drag-region" title="拖动挂件"><img src="assets/app-icon.png" alt=""><strong>二代测试工具</strong><i data-lucide="grip-horizontal"></i></div>
+    <button id="restore" title="返回主窗口" aria-label="返回主窗口"><i data-lucide="panel-top-open"></i></button>
+  </header>
+  <div class="connection"><span id="connection-dot"></span><span id="endpoint">后台未连接</span><button id="settings" title="打开设置" aria-label="打开设置"><i data-lucide="settings-2"></i></button></div>
+  <main>
+    <div class="metric-strip"><div><span>CPU</span><strong id="cpu">--</strong></div><div><span>内存</span><strong id="memory">--</strong></div><span id="sample-state">未监控</span></div>
+    <section class="quick-row"><i data-lucide="radio-tower"></i><div><h2>导航录制</h2><span id="navigation-state">待机</span></div><button id="navigation" class="start" title="开始导航录制" aria-label="开始导航录制"><i data-lucide="play"></i></button><button id="stop-navigation" class="stop" title="停止导航录制" aria-label="停止导航录制"><i data-lucide="square"></i></button></section>
+    <section class="quick-row"><i data-lucide="monitor"></i><div><h2>电脑录屏</h2><span id="screen-state">待机</span></div><button id="screen" class="start blue" title="开始电脑录屏" aria-label="开始电脑录屏"><i data-lucide="circle-dot"></i></button><button id="stop-screen" class="stop" title="停止电脑录屏" aria-label="停止电脑录屏"><i data-lucide="square"></i></button></section>
+    <section class="quick-row"><i data-lucide="cpu"></i><div><h2>CPU 与内存</h2><span id="monitor-state">待机</span></div><button id="monitor" class="start" title="开始资源监控" aria-label="开始资源监控"><i data-lucide="play"></i></button><button id="stop-monitor" class="stop" title="结束采样并生成报告" aria-label="结束采样并生成报告"><i data-lucide="square"></i></button></section>
+    <section class="script-section"><div class="script-heading"><h2>测试脚本</h2><span id="script-state">待机</span></div><div class="script-controls"><select id="script-choice" aria-label="选择测试脚本"><option value="">加载中</option></select><button id="script" class="start" title="运行所选脚本" aria-label="运行所选脚本"><i data-lucide="play"></i></button><button id="stop-script" class="stop" title="停止所选脚本并收集结果" aria-label="停止所选脚本并收集结果"><i data-lucide="square"></i></button></div></section>
+  </main>
+  <footer><span id="label">a2_nav</span><div><button id="files" title="文件上传与下载" aria-label="文件上传与下载"><i data-lucide="folder-sync"></i></button><button id="commands" title="快捷命令" aria-label="快捷命令"><i data-lucide="terminal"></i></button><button id="results" title="打开本地结果目录" aria-label="打开本地结果目录"><i data-lucide="folder-open"></i></button></div></footer>
+  <div id="message" role="status" hidden></div>
+</body>
+</html>

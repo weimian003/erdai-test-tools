@@ -1,7 +1,7 @@
 VSVersionInfo(
     ffi=FixedFileInfo(
-        filevers=(1, 0, 1, 0),
-        prodvers=(1, 0, 1, 0),
+        filevers=(1, 2, 0, 0),
+        prodvers=(1, 2, 0, 0),
         mask=0x3f,
         flags=0x0,
         OS=0x40004,
@@ -13,11 +13,11 @@ VSVersionInfo(
         StringFileInfo([
             StringTable('040904B0', [
                 StringStruct('FileDescription', '二代测试工具'),
-                StringStruct('FileVersion', '1.0.1'),
+                StringStruct('FileVersion', '1.2.0'),
                 StringStruct('InternalName', 'NavTestDesk'),
                 StringStruct('OriginalFilename', '二代测试工具.exe'),
                 StringStruct('ProductName', '二代测试工具'),
-                StringStruct('ProductVersion', '1.0.1'),
+                StringStruct('ProductVersion', '1.2.0'),
             ]),
         ]),
         VarFileInfo([VarStruct('Translation', [1033, 1200])]),

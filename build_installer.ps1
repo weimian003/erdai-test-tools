@@ -5,8 +5,8 @@ Set-Location -LiteralPath $PSScriptRoot
 if (-not $SkipAppBuild) {
     & "$PSScriptRoot/build.ps1"
 }
-$app = Get-Item -LiteralPath 'dist/v1.0.1/二代测试工具.exe'
-if ($app.VersionInfo.ProductName -ne '二代测试工具' -or $app.VersionInfo.ProductVersion -ne '1.0.1') {
+$app = Get-Item -LiteralPath 'dist/v1.2.0/二代测试工具.exe'
+if ($app.VersionInfo.ProductName -ne '二代测试工具' -or $app.VersionInfo.ProductVersion -ne '1.2.0') {
     throw 'Application name or version metadata does not match the installer'
 }
 
@@ -41,4 +41,4 @@ Copy-Item -LiteralPath (Join-Path $compilerRoot 'COPYING') -Destination 'license
 New-Item -ItemType Directory -Path 'dist/installer' -Force | Out-Null
 & $compiler /NOCD /INPUTCHARSET UTF8 /V3 'installer/setup.nsi'
 if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
-Write-Host "Built: $PSScriptRoot/dist/installer/ErDaiTestTools-1.0.1-Setup.exe"
+Write-Host "Built: $PSScriptRoot/dist/installer/ErDaiTestTools-1.2.0-Setup.exe"

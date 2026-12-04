@@ -2,6 +2,7 @@ const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const { spawn } = require("node:child_process");
 
 (async () => {
   let browser;
@@ -11,15 +12,16 @@ const path = require("node:path");
     catch { await new Promise((resolve) => setTimeout(resolve, 500)); }
   }
   assert(browser, "Native WebView2 debugger became available");
-  const page = browser.contexts().flatMap((context) => context.pages()).find((page) => !page.url().startsWith("devtools:"));
+  const page = browser.contexts().flatMap((context) => context.pages()).find((page) => page.url().includes("index.html"));
   assert(page, "Native WebView2 page found");
   const errors = []; page.on("pageerror", (error) => errors.push(error.message));
   const output = path.resolve(__dirname, "../qa-output");
   fs.mkdirSync(output, { recursive: true });
   let original;
+  let fixture;
   try {
     await page.waitForFunction(() => typeof state !== "undefined" && state.ready, { timeout: 30000 });
-    assert.equal(await page.textContent(".version"), "V1.0.1");
+    assert.equal(await page.textContent(".version"), "V1.2.0");
     assert.equal(await page.title(), "二代测试工具");
     assert.equal(await page.textContent(".brand strong"), "二代测试工具");
     await page.waitForFunction(() => {
@@ -36,6 +38,33 @@ const path = require("node:path");
     await page.click("#report-zoom-in"); assert.equal(await page.textContent("#report-zoom-label"), "125%");
     await page.click("#report-fit");
     await page.screenshot({ path: path.join(output, "native-exe-reports.png"), fullPage: true });
+    fixture = spawn("python", ["-B", path.join(__dirname, "monitor_ssh_fixture.py")], { cwd: path.resolve(__dirname, ".."), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const endpoint = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("SSH fixture did not start")), 10000);
+      let data = "";
+      fixture.stdout.on("data", (chunk) => { data += chunk.toString(); if (data.includes("\n")) { clearTimeout(timeout); resolve(JSON.parse(data.trim())); } });
+      fixture.on("error", (error) => { clearTimeout(timeout); reject(error); });
+    });
+    await page.evaluate((settings) => populate(settings), { ...original, host: "127.0.0.1", port: endpoint.port, username: "test", auth: "password", local_results: path.join(output, "native-monitor-results"), monitor_interval: .2, monitor_duration: 0, monitor_processes: true });
+    await page.fill("#password", "test-only"); await page.click("#connect-button");
+    await page.waitForSelector("#confirm-dialog[open]");
+    assert((await page.textContent("#confirm-detail")).includes(endpoint.fingerprint));
+    await page.click("#confirm-accept"); await page.waitForFunction(() => state.connection.status === "connected");
+    await page.click('[data-view="monitor"]'); await page.click("#start-monitor");
+    await page.waitForFunction(() => state.monitor?.sample_count >= 3, null, { timeout: 20000 });
+    assert.match(await page.textContent("#monitor-cpu"), /30\.0%/);
+    assert.match(await page.textContent("#monitor-memory"), /50\.0%/);
+    assert.match(await page.textContent("#monitor-process-table"), /nav-worker/);
+    await page.screenshot({ path: path.join(output, "native-exe-monitor-running.png"), fullPage: true });
+    await page.click("#stop-monitor");
+    await page.waitForFunction(() => state.monitor?.status === "stopped" && document.getElementById("monitor-report-image").naturalWidth > 0, null, { timeout: 40000 });
+    const monitorReport = await page.evaluate(() => state.reports.find((report) => report.id === state.monitor.report_id));
+    assert.equal(monitorReport.status, "completed");
+    assert.deepEqual(fs.readdirSync(monitorReport.local_dir).sort(), ["data.zip", "report.png"]);
+    assert.equal(await page.locator("#monitor-report-folder").isEnabled(), true);
+    await page.screenshot({ path: path.join(output, "native-exe-monitor-report.png"), fullPage: true });
+    await page.click("#connect-button"); await page.waitForFunction(() => state.connection.status === "disconnected");
+    assert.equal(await page.locator("#monitor-report-view").isEnabled(), true);
     await page.click('[data-view="settings"]');
     await page.fill("#local_output", output); await page.fill("#environment", original.environment);
     await page.click('[data-view="overview"]'); await page.fill("#label", "qa_screen");
@@ -78,6 +107,7 @@ const path = require("node:path");
     if (original) {
       await page.evaluate(async (settings) => { await pywebview.api.stop_screen(); await pywebview.api.save_settings(settings); populate(settings); }, original);
     }
+    if (fixture) fixture.kill();
     await browser.close();
   }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

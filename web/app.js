@@ -1,10 +1,10 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const state = { settings: {}, connection: { status: "disconnected" }, jobs: [], screen: { status: "idle" }, cursor: 0, logs: [], files: [], selected: null, filePath: "", editing: null, ready: false, polling: false, connecting: false, actions: new Set(), dialogBusy: false, reports: [], scripts: [], reportId: null, reportPage: 0, reportZoom: 100, reportImageKey: "", reportLoadToken: 0 };
-const active = (job) => ["queued", "running", "stopping", "collecting"].includes(job.status);
+const active = (job) => ["queued", "running", "stopping", "collecting", "exporting"].includes(job.status);
 const statusNames = { queued: "准备中", running: "运行中", stopping: "停止中", collecting: "下载结果中", completed: "已完成", stopped: "已停止", cancelled: "已取消", failed: "失败", starting: "启动中", recording: "录制中", idle: "待机" };
-const canStop = (job) => !!job && active(job) && job.status !== "stopping" && !state.actions.has("job-" + job.id);
-const jobStatus = (job) => job.status === "stopping" && ["recorder", "script"].includes(job.kind) && !job.execution_status ? "收尾中" : statusNames[job.status] || job.status;
+const canStop = (job) => !!job && active(job) && !["stopping", "exporting"].includes(job.status) && !state.actions.has("job-" + job.id);
+const jobStatus = (job) => job.status === "exporting" ? "生成报告中" : job.status === "stopping" && job.kind === "monitor" ? "结束采样中" : job.status === "stopping" && ["recorder", "script"].includes(job.kind) && !job.execution_status ? "收尾中" : statusNames[job.status] || job.status;
 const esc = (text) => String(text ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
 const icon = (name) => `<i data-lucide="${name}"></i>`;
 function icons() { if (window.lucide) window.lucide.createIcons(); }
@@ -41,8 +41,9 @@ async function stopJob(jobId) {
 }
 function values() {
   const result = structuredClone(state.settings);
-  document.querySelectorAll("[data-setting]").forEach((input) => { result[input.dataset.setting] = input.type === "checkbox" ? input.checked : ["port", "fps", "script_duration"].includes(input.dataset.setting) ? Number(input.value) : input.value; });
+  document.querySelectorAll("[data-setting]").forEach((input) => { result[input.dataset.setting] = input.type === "checkbox" ? input.checked : input.type === "number" || ["fps"].includes(input.dataset.setting) ? Number(input.value) : input.value; });
   if ($("script-duration-mode").value === "manual") result.script_duration = 0;
+  if ($("monitor-duration-mode").value === "manual") result.monitor_duration = 0;
   return result;
 }
 function populate(settings) {
@@ -51,6 +52,8 @@ function populate(settings) {
   $("screen_scope").value = settings.all_screens ? "all" : "primary";
   $("script-duration-mode").value = settings.script_duration ? "timer" : "manual";
   durationMode();
+  $("monitor-duration-mode").value = settings.monitor_duration ? "timer" : "manual";
+  monitorDurationMode();
   $("remote-path").value = settings.remote_output;
   authFields(); preview(); renderPresets();
 }
@@ -96,6 +99,7 @@ function renderControls() {
   $("stop-screen").disabled = !recordingScreen || state.screen.status === "stopping" || state.actions.has("stop-screen");
   $("open-last-recording").disabled = recordingScreen || !state.screen.path || !state.screen.size_bytes;
   $("minimize-window").disabled = !state.ready || state.actions.has("minimize-window");
+  $("quick-widget").disabled = !state.ready || state.actions.has("minimize-window");
   ["fps", "screen_scope", "screen_resolution", "screen_encoder", "screen_quality", "screen_audio", "screen_cursor"].forEach((id) => { $(id).disabled = recordingScreen || state.actions.has("start-screen") || state.actions.has("start-recording"); });
   const isConnecting = state.connecting || state.connection.status === "connecting";
   $("connect-button").disabled = !state.ready || isConnecting || state.actions.has("connect-button");
@@ -109,6 +113,7 @@ function renderControls() {
   $("save-settings-bottom").disabled = !state.ready || state.actions.has("save");
   $("run-custom").disabled = !state.ready || !online || state.actions.has("run-custom");
   renderReportControls();
+  renderMonitorControls();
   icons();
 }
 function renderStatus() {
@@ -139,8 +144,8 @@ function jobsHTML(jobs) {
   if (!jobs.length) return `<div class="empty-row">${icon("workflow")}<span>暂无任务</span></div>`;
   return jobs.map((job) => {
     const transfer = job.kind === "transfer" || job.status === "collecting"; const percentage = job.total ? Math.min(100, job.done / job.total * 100) : job.status === "completed" ? 100 : 0;
-    const detail = job.error || (transfer ? `${size(job.done)} / ${size(job.total)} · ${job.path || "准备文件"}` : job.command);
-    const stopTitle = job.status === "stopping" ? job.execution_status || job.kind === "transfer" ? "正在取消传输" : "等待远端收尾" : transfer ? "取消传输" : "发送 Ctrl+C";
+    const detail = job.error || (transfer ? `${size(job.done)} / ${size(job.total)} · ${job.path || "准备文件"}` : job.command || job.path);
+    const stopTitle = job.kind === "monitor" ? "结束采样并生成报告" : job.status === "stopping" ? job.execution_status || job.kind === "transfer" ? "正在取消传输" : "等待远端收尾" : transfer ? "取消传输" : "发送 Ctrl+C";
     return `<div class="job-row">${icon(transfer ? "folder-sync" : job.kind === "recorder" ? "radio-tower" : "terminal")}<div><div class="job-name">${esc(job.name)}</div><div class="job-detail ${job.error ? "error" : ""}" title="${esc(detail)}">${esc(detail)}</div>${transfer ? `<div class="progress-track"><span style="width:${percentage}%"></span></div>` : ""}</div><span class="job-state ${esc(job.status)}">${active(job) ? '<span class="status-dot online"></span>' : ""}${esc(jobStatus(job))}</span><span class="job-time">${duration(job.elapsed)}</span>${active(job) ? `<button class="icon-button stop-button" data-job-stop="${esc(job.id)}" ${canStop(job) ? "" : "disabled"} title="${stopTitle}" aria-label="停止 ${esc(job.name)}">${icon("square")}</button>` : `<span></span>`}</div>`;
   }).join("");
 }
@@ -154,12 +159,14 @@ function renderJobs() {
   $("transfer-jobs").innerHTML = jobsHTML(state.jobs.filter((job) => job.kind === "transfer").slice(0, 8));
   $("command-jobs").innerHTML = jobsHTML(state.jobs.filter((job) => job.kind === "command").slice(0, 8));
   $("script-jobs").innerHTML = jobsHTML(state.jobs.filter((job) => job.kind === "script").slice(0, 4));
+  $("monitor-jobs").innerHTML = jobsHTML(state.jobs.filter((job) => job.kind === "monitor").slice(0, 3));
   icons();
 }
 function showView(view) {
   document.querySelectorAll(".view").forEach((element) => element.classList.toggle("active", element.id === "view-" + view));
   document.querySelectorAll(".nav-item").forEach((button) => button.classList.toggle("active", button.dataset.view === view));
-  $("view-title").textContent = { overview: "测试工作台", scripts: "脚本测试", files: "文件传输", commands: "快捷命令", settings: "环境与设置" }[view];
+  $("view-title").textContent = { overview: "测试工作台", scripts: "脚本测试", monitor: "CPU 与内存", files: "文件传输", commands: "快捷命令", settings: "环境与设置" }[view];
+  if (view === "monitor") requestAnimationFrame(renderMonitor);
   if (view === "files" && state.connection.status === "connected" && !state.filePath) action("browse", () => browse())();
 }
 function renderPresets() {
@@ -218,9 +225,10 @@ async function poll() {
     const transferCompleted = result.jobs.some((job) => job.kind === "transfer" && job.status === "completed" && state.jobs.find((old) => old.id === job.id && active(old)));
     state.connection = result.connection; state.jobs = result.jobs; state.screen = result.screen; state.cursor = result.cursor;
     state.reports = result.reports || [];
+    state.monitor = result.monitor || { status: "idle", history: [] };
     $("closing-banner").hidden = !result.closing;
     if (result.events.length) { state.logs.push(...result.events); state.logs = state.logs.slice(-1200); renderLogs(); }
-    renderJobs(); renderStatus(); renderReports();
+    renderJobs(); renderStatus(); renderReports(); renderMonitor();
     if (wasOnline && state.connection.status !== "connected") { state.filePath = ""; state.files = []; state.selected = null; $("file-table").innerHTML = '<tr><td colspan="5" class="file-empty">未连接后台</td></tr>'; $("file-count").textContent = "未连接后台"; }
     if (transferCompleted && state.filePath && state.connection.status === "connected") action("browse", () => browse(state.filePath))();
   } catch (error) { $("bridge-warning").hidden = false; $("bridge-warning").textContent = error.message; }
@@ -245,7 +253,8 @@ bind("stop-recording", async () => { const job = state.jobs.find((item) => item.
 bind("start-screen", async () => { await api("start_screen", values()); toast("电脑录屏已开始"); await poll(); });
 bind("stop-screen", async () => { await api("stop_screen"); await poll(); });
 bind("open-last-recording", () => api("open_recording"));
-bind("minimize-window", () => api("minimize_window"));
+bind("minimize-window", () => api("minimize_window", values()));
+bind("quick-widget", () => api("minimize_window", values()), "minimize-window");
 bind("choose-output", async () => { const paths = await choose("folder"); if (paths.length) $("local_output").value = paths[0]; });
 bind("choose-key", async () => { const paths = await choose("key"); if (paths.length) $("private_key").value = paths[0]; });
 bind("open-recordings", () => api("open_local", "recordings"));
@@ -279,5 +288,7 @@ bind("clear-logs", () => { state.logs = []; renderLogs(); });
 function clock() { $("clock").textContent = new Date().toLocaleString("zh-CN", { hour12: false }); }
 clock(); setInterval(clock, 1000); icons(); renderControls();
 window.addEventListener("pywebviewready", initialize);
+window.navdeskWidgetSettings = values;
+window.navdeskShowView = showView;
 if (window.pywebview?.api) initialize();
 setTimeout(() => { if (!state.ready) { $("bridge-warning").hidden = false; $("bridge-warning").textContent = "桌面连接不可用，请通过二代测试工具或启动工具.cmd 打开"; } }, 4000);

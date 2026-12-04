@@ -5,6 +5,7 @@ from pathlib import Path
 import webview
 
 from navdesk.api import DesktopApi
+from navdesk.floating import FloatingWindow
 
 
 def main():
@@ -19,6 +20,7 @@ def main():
         width=1280, height=860, min_size=(920, 640), background_color="#f5f7fa", text_select=True,
     )
     api._window = window
+    api._floating = FloatingWindow(api, window)
     window.events.closing += api._on_closing
     webview.start(gui="edgechromium", debug="--debug" in sys.argv, private_mode=True,
                   icon=str(bundle / "assets" / "app-icon.ico"))

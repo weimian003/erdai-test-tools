@@ -19,7 +19,7 @@ function renderReportControls() {
   $("report-page").disabled = !count;
   $("report-prev").disabled = !count || state.reportPage <= 0;
   $("report-next").disabled = !count || state.reportPage >= count - 1;
-  $("retry-report").disabled = !state.ready || !online || !report?.execution_status || state.jobs.some((job) => job.report_id === state.reportId && active(job)) || state.actions.has("retry-report");
+  $("retry-report").disabled = !state.ready || !online || report?.local_only || !report?.execution_status || state.jobs.some((job) => job.report_id === state.reportId && active(job)) || state.actions.has("retry-report");
   $("open-report-folder").disabled = !report || !["completed", "partial"].includes(report.status);
   $("open-report-image").disabled = !count || $("report-image").hidden;
   ["report-zoom-in", "report-zoom-out", "report-fit"].forEach((id) => { $(id).disabled = !count || $("report-image").hidden; });
@@ -37,7 +37,7 @@ function renderReports(force = false) {
   state.reportPage = Math.min(state.reportPage, Math.max(0, images.length - 1));
   $("report-page").innerHTML = images.length ? images.map((path, index) => `<option value="${index}">${index + 1} / ${images.length} · ${esc(path.split("/").pop())}</option>`).join("") : "<option>暂无图片</option>";
   if (images.length) $("report-page").value = state.reportPage;
-  $("report-state").textContent = report ? `${reportStates[report.status] || report.status}${report.error ? " · " + report.error : ""}` : "";
+  $("report-state").textContent = report ? `${report.status === "exporting" ? "正在本机生成资源报告" : reportStates[report.status] || report.status}${report.error ? " · " + report.error : ""}` : "";
   $("report-state").classList.toggle("error", !!report?.error);
   if (images.length) {
     const key = `${report.id}:${report.local_dir}:${images[state.reportPage]}`;

@@ -7,16 +7,19 @@ from PyInstaller.archive.readers import CArchiveReader
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    executable = Path(sys.argv[1]) if len(sys.argv) > 1 else root / "dist" / "v1.0.1" / "二代测试工具.exe"
+    executable = Path(sys.argv[1]) if len(sys.argv) > 1 else root / "dist" / "v1.2.0" / "二代测试工具.exe"
     archive = CArchiveReader(str(executable))
     files = {name.replace("\\", "/") for name in archive.toc}
     required = {"assets/app-icon.ico", "assets/app-icon.png", "scripts/navigation/goal_accuracy_test.py",
                 "scripts/cruise/goal_accuracy.sh", "scripts/cruise/path_deviation.sh",
                 "native/bin/NavDeskRecorder.exe", "python313.dll", "web/index.html", "web/vendor/lucide.js",
-                "web/assets/app-icon.png", "web/assets/app-icon.ico"}
+                "web/assets/app-icon.png", "web/assets/app-icon.ico", "web/monitor.js", "scripts/resources/device_monitor.py",
+                "web/widget.html", "web/widget.js", "web/widget.css"}
     assert not required - files, f"Missing packaged resources: {required - files}"
     modules = archive.open_embedded_archive("PYZ.pyz").toc
-    assert {"navdesk.api", "paramiko", "webview", "PIL.Image"} <= modules.keys()
+    assert {"navdesk.api", "navdesk.floating", "navdesk.monitor", "navdesk.vendor.device_monitor", "paramiko", "webview", "PIL.Image", "numpy", "matplotlib", "matplotlib.backends.backend_agg"} <= modules.keys()
+    assert not {"pandas", "scipy", "openpyxl", "cv2"} & modules.keys(), "Unneeded optional libraries were bundled"
+    assert any("mpl-data/fonts/ttf" in name for name in files), "Bundled report fonts are missing"
     with Image.open(root / "assets" / "app-icon.ico") as icon:
         assert {(size, size) for size in (16, 24, 32, 48, 64, 128, 256)} <= icon.ico.sizes()
         assert max(ImageStat.Stat(icon.ico.getimage((32, 32)).convert("RGB")).stddev) > 20

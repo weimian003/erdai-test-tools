@@ -8,7 +8,7 @@ from packaging.requirements import Requirement
 def main():
     destination = Path(__file__).resolve().parents[1] / "licenses"
     destination.mkdir(exist_ok=True)
-    pending = ["paramiko", "pywebview", "Pillow", "pythonnet", "PyInstaller"]
+    pending = ["paramiko", "pywebview", "Pillow", "pythonnet", "PyInstaller", "matplotlib", "numpy"]
     seen = set()
     notices = ["Bundled third-party dependencies\n"]
     while pending:

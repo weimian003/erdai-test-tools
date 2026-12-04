@@ -18,11 +18,12 @@ import webview
 
 from .config import DEFAULTS, Settings, preset_command, recorder_command, remote_path, shell_command
 from .reports import ReportStore, SCRIPTS
+from .monitor import ResourceMonitor
 from .screen import ScreenRecorder
 from .ssh import Cancelled, UntrustedHost, connect_client, download, fingerprint, upload
 
 
-ACTIVE = {"queued", "running", "stopping", "collecting"}
+ACTIVE = {"queued", "running", "stopping", "collecting", "exporting"}
 REMOTE_STOP_NOTICE_SECONDS = 30
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 
@@ -53,6 +54,7 @@ class DesktopApi:
         self._transfer_lock = threading.Lock()
         self._client = None
         self._window = None
+        self._floating = None
         self._connection = {"status": "disconnected", "host": "", "port": None, "username": "", "fingerprint": ""}
         self._jobs = {}
         self._events = []
@@ -65,6 +67,7 @@ class DesktopApi:
         self._log_path = logs / (datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".log")
         self._screen = ScreenRecorder(self._log, self._bundle)
         self._reports = ReportStore(self._settings.directory)
+        self._monitor = ResourceMonitor(self._log, self._reports)
         self._log("system", "二代测试工具已就绪")
         if self._settings.warning:
             self._log("error", self._settings.warning)
@@ -150,7 +153,47 @@ class DesktopApi:
             events = [event for event in self._events if event["id"] > int(cursor)]
             return {"connection": connection, "jobs": [self._job_snapshot(job) for job in reversed(list(self._jobs.values()))],
                     "screen": self._screen.snapshot(), "events": events, "cursor": self._sequence, "closing": self._closing,
-                    "reports": self._reports.snapshot()}
+                    "reports": self._reports.snapshot(), "monitor": self._monitor.snapshot()}
+
+    @exposed
+    def start_monitor(self, values):
+        with self._operation_lock:
+            client = self._require_client()
+            if any(job["kind"] == "monitor" for job in self._active_jobs()):
+                raise ValueError("资源监控已在运行或正在生成报告")
+            settings = self._settings.save(values)
+            identity = dict(self._connection)
+            job = self._new_job("CPU 与内存监控", "monitor")
+            report_id = datetime.now().strftime("%Y%m%d_%H%M%S_") + job["id"][:10]
+            root = Path(settings["local_results"]).expanduser().resolve() / "resources"
+            try:
+                record = self._reports.create({"id": report_id, "name": "CPU 与内存监控", "kind": "monitor", "local_only": True,
+                    "time": datetime.now().astimezone().isoformat(), "host": identity["host"], "port": identity["port"], "username": identity["username"],
+                    "local_root": str(root), "local_dir": str(root / report_id), "status": "queued", "images": [], "error": "", "execution_status": None})
+            except Exception as error:
+                with self._lock:
+                    job.update(status="failed", error=str(error))
+                raise
+            job.update(report_id=report_id, path=record["local_dir"])
+            self._monitor.prepare(job, record)
+            def set_status(status, error=""):
+                with self._lock:
+                    if job["cancel"].is_set() and status in ("queued", "running"):
+                        status = "stopping"
+                    job.update(status=status, error=error)
+            def worker():
+                try:
+                    self._monitor.run(client, job, record, settings, set_status)
+                except Exception as error:
+                    set_status("failed", str(error))
+                    self._monitor.update(status="failed", error=str(error))
+                    self._log("error", f"资源监控：{error}")
+                finally:
+                    with self._lock:
+                        job["elapsed"] = time.monotonic() - job["started"]
+            job["thread"] = threading.Thread(target=worker, daemon=True, name="monitor-" + job["id"])
+            job["thread"].start()
+            return self._job_snapshot(job)
 
     @exposed
     def connect(self, values, password="", approved=None):
@@ -212,7 +255,7 @@ class DesktopApi:
                  "size": item.st_size, "modified": item.st_mtime} for item in items
             ], key=lambda item: (not item["directory"], item["name"].casefold()))}
 
-    def _start_remote(self, command, name, kind, settings, environment=True, owns_screen=False, prepare=None, finalize=None, report_id=None):
+    def _start_remote(self, command, name, kind, settings, environment=True, owns_screen=False, prepare=None, finalize=None, report_id=None, script_id=None):
         client = self._require_client()
         full_command = shell_command(command, settings, environment)
         job = self._new_job(name, kind)
@@ -220,6 +263,8 @@ class DesktopApi:
         job["owns_screen"] = owns_screen
         if report_id:
             job["report_id"] = report_id
+        if script_id:
+            job["script_id"] = script_id
         def worker():
             channel = None
             try:
@@ -383,7 +428,7 @@ class DesktopApi:
             self._collect_report(client, job, self._reports.get(report_id))
         try:
             return self._start_remote(command, script["name"], "script", settings, environment,
-                                      prepare=prepare, finalize=finalize, report_id=report_id)
+                                      prepare=prepare, finalize=finalize, report_id=report_id, script_id=script_id)
         except Exception as error:
             self._reports.update(record["id"], status="failed", error=str(error))
             raise
@@ -423,8 +468,10 @@ class DesktopApi:
     @exposed
     def retry_report(self, report_id):
         with self._operation_lock:
-            client = self._require_client()
             report = self._reports.get(report_id)
+            if report.get("local_only"):
+                raise ValueError("资源报告已保存在本机，不需要从机器人下载")
+            client = self._require_client()
             if not report.get("execution_status"):
                 raise ValueError("未确认远端脚本退出，请先核实远端状态，不能自动下载")
             identity = (self._connection["host"], self._connection["port"], self._connection["username"])
@@ -469,9 +516,13 @@ class DesktopApi:
             job = self._jobs.get(job_id)
             if not job or job["status"] not in ACTIVE:
                 return None
+            if job["status"] == "exporting":
+                return self._job_snapshot(job)
             # Only the worker sends Ctrl+C; repeated requests must not interrupt cleanup.
             job["cancel"].set()
             job["status"] = "stopping"
+            if job["kind"] == "monitor":
+                self._monitor.update(status="stopping")
             return self._job_snapshot(job)
 
     @exposed
@@ -499,9 +550,11 @@ class DesktopApi:
         os.startfile(str(path.resolve()))
 
     @exposed
-    def minimize_window(self):
+    def minimize_window(self, values=None):
         if not self._window:
             raise ValueError("本机窗口尚未准备就绪")
+        if self._floating and values is not None:
+            self._floating.update_settings(values)
         self._window.minimize()
 
     def _start_transfer(self, name, operation):

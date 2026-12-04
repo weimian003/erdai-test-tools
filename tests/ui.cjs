@@ -14,6 +14,7 @@ async function mockBridge(reportImage) {
     local_output: "C:\\Users\\Tester\\Videos\\NavTestDesk", fps: 30, all_screens: false, sync_screen: true, screen_resolution: "1080p",
     screen_encoder: "auto", screen_quality: "balanced", screen_audio: false, screen_cursor: true,
     local_results: "C:\\Users\\Tester\\Documents\\NavTestDesk\\Reports", script_duration: 0,
+    monitor_interval: 1, monitor_duration: 0, monitor_processes: true, monitor_cpu_high: 80, monitor_memory_high: 85, monitor_rss_jump: 128,
     presets: [
       { id: "topics", name: "查看 ROS 话题", command: "ros2 topic list", environment: true },
       { id: "nodes", name: "查看 ROS 节点", command: "ros2 node list", environment: true },
@@ -28,13 +29,23 @@ async function mockBridge(reportImage) {
   window.__screen = { status: "idle", path: "", elapsed: 0, frames: 0, preview: "" };
   window.__jobs = [];
   window.__reports = [];
+  window.__monitor = { status: "idle", sample_count: 0, history: [], processes: [], metadata: {} };
   window.__holdStops = false;
   window.__stopDelay = false;
   const ok = (data) => ({ ok: true, data });
   window.pywebview = { api: new Proxy({}, { get: (_, method) => async (...args) => {
     window.__calls.push({ method, args });
     if (method === "bootstrap") return ok({ settings: window.__settings, log_path: "C:\\Users\\Tester\\AppData\\Local\\NavTestDesk\\logs\\20261203.log", config_dir: "C:\\Users\\Tester\\AppData\\Local\\NavTestDesk", scripts: [ { id: "navigation", name: "导航到点精度" }, { id: "cruise_goal", name: "巡航到点精度" }, { id: "cruise_path", name: "巡航路线偏离" } ] });
-    if (method === "poll") return ok({ connection: window.__connection, jobs: window.__jobs, screen: window.__screen, reports: window.__reports, events: [], cursor: 0, closing: false });
+    if (method === "poll") return ok({ connection: window.__connection, jobs: window.__jobs, screen: window.__screen, reports: window.__reports, monitor: window.__monitor, events: [], cursor: 0, closing: false });
+    if (method === "start_monitor") {
+      const job = { id: "monitor-job", report_id: "monitor-report", name: "CPU 与内存监控", kind: "monitor", status: "running", elapsed: 90 };
+      window.__jobs.unshift(job);
+      window.__reports.unshift({ id: job.report_id, kind: "monitor", local_only: true, name: job.name, time: "2026-12-03T19:00:00+08:00", host: "test-only", status: "running", images: [], local_dir: "C:\\reports\\monitor", error: "" });
+      const history = Array.from({ length: 60 }, (_, index) => ({ elapsed_seconds: index, collection_segment: index > 30 ? 1 : 0, cpu_busy_pct: 30 + Math.sin(index / 4) * 10, cpu_iowait_pct: 2, memory_used_pct: 50 + index / 10, memory_used_kib: 4194304, memory_total_kib: 8388608, swap_used_kib: 0, swap_total_kib: 1048576, timestamp: "2026-12-03T19:00:00+08:00" }));
+      window.__monitor = { status: "running", job_id: job.id, report_id: job.report_id, host: "test-only", sample_count: 60, metadata: { hostname: "nav-device", cpu_model: "Fixture CPU", cores: ["cpu0", "cpu1"], os: "Linux Fixture" }, history, latest: history.at(-1), spikes: 2,
+        processes: [{ pid: 42, name: "nav2-controller", cpu_core_pct: 120, rss_mib: 100, threads: 8 }, { pid: 43, name: '<script>alert("unsafe")</script>', cpu_core_pct: 20, rss_mib: 500, threads: 4 }] };
+      return ok(job);
+    }
     if (method === "save_settings") { window.__settings = args[0]; return ok(args[0]); }
     if (method === "connect") { window.__connection = { status: "connected", host: args[0].host, username: args[0].username }; return ok({ trust_required: false }); }
     if (method === "disconnect") { window.__connection.status = "disconnected"; return ok(); }
@@ -46,6 +57,10 @@ async function mockBridge(reportImage) {
       if (job) {
         const collecting = job.status === "collecting";
         job.status = window.__holdStops ? "stopping" : collecting ? "cancelled" : "stopped";
+        if (job.kind === "monitor") {
+          job.status = "exporting"; window.__monitor.status = "exporting";
+          window.__reports.find((report) => report.id === job.report_id).status = "exporting";
+        }
         if (job.kind === "script" && !window.__holdStops) {
           const report = window.__reports.find((report) => report.id === job.report_id);
           if (report) { report.status = collecting ? "cancelled" : "completed"; report.execution_status = "stopped"; if (!collecting) report.images = ["details_001.png", "details_002.png"]; }
@@ -123,6 +138,32 @@ async function layoutChecks(page) {
     await page.screenshot({ path: path.join(output, "cleanup-waiting-1280.png"), fullPage: true });
     assert.deepEqual(await layoutChecks(page), []);
     await page.evaluate(async () => { window.__holdStops = false; window.__jobs[0].status = "stopped"; window.__screen.status = "completed"; await poll(); });
+    await page.click('[data-view="monitor"]');
+    await page.click("#start-monitor"); await page.waitForFunction(() => state.monitor?.sample_count === 60);
+    assert.equal(await page.locator("#start-monitor").isDisabled(), true);
+    assert.equal(await page.locator("#monitor_interval").isDisabled(), true);
+    assert.match(await page.textContent("#monitor-cpu"), /%/);
+    assert.equal(await page.locator("#monitor-process-table script").count(), 0);
+    assert.match(await page.locator("#monitor-process-table tr").first().textContent(), /nav2-controller/);
+    await page.click("#monitor-sort-memory");
+    assert.match(await page.locator("#monitor-process-table tr").first().textContent(), /unsafe/);
+    assert.deepEqual(await layoutChecks(page), []);
+    const canvasColors = await page.evaluate(() => {
+      const canvas = document.getElementById("monitor-cpu-chart"); const pixels = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+      let colored = 0; for (let index = 0; index < pixels.length; index += 4) if (pixels[index + 3] > 0 && pixels[index + 1] > pixels[index] + 20) colored++;
+      return colored;
+    });
+    assert(canvasColors > 50, "CPU curve is rendered");
+    await page.screenshot({ path: path.join(output, "monitor-running-1280.png"), fullPage: true });
+    await page.click("#stop-monitor"); await page.waitForFunction(() => state.jobs[0].status === "exporting");
+    assert.equal(await page.locator("#stop-monitor").isDisabled(), true);
+    assert.equal(await page.locator("#start-monitor").isDisabled(), true);
+    assert.equal(await page.locator('[data-job-stop="monitor-job"]').first().isDisabled(), true);
+    await page.evaluate(async () => { const job = window.__jobs.find((item) => item.id === "monitor-job"); job.status = "stopped"; window.__monitor.status = "stopped"; Object.assign(window.__reports.find((item) => item.id === "monitor-report"), { status: "completed", execution_status: "stopped", images: ["report.png"] }); await poll(); });
+    await page.waitForFunction(() => document.getElementById("monitor-report-image").naturalWidth > 0);
+    assert.equal(await page.locator("#monitor-report-folder").isEnabled(), true);
+    await page.click("#monitor-report-zoom-in"); assert.equal(await page.textContent("#monitor-report-zoom"), "125%");
+    await page.click("#monitor-report-fit");
     await page.click('[data-view="files"]'); await page.waitForFunction(() => state.files.length === 4);
     assert.equal(await page.locator("#file-table script").count(), 0);
     await page.locator('[data-file-select="2"]').check(); assert.equal(await page.locator("#download-selected").isDisabled(), false);
@@ -139,7 +180,7 @@ async function layoutChecks(page) {
     assert.deepEqual(await layoutChecks(page), []);
     await page.click('[data-view="scripts"]');
     assert.equal(await page.locator("#script-choice option").count(), 3);
-    await page.click("#run-script"); await page.waitForFunction(() => state.reports.length === 1);
+    await page.click("#run-script"); await page.waitForFunction(() => state.reports.some((report) => report.id === "report-1"));
     assert.equal(await page.locator("#run-script").isDisabled(), true);
     await page.evaluate(() => { window.__holdStops = true; });
     await page.click("#stop-script");
@@ -174,15 +215,18 @@ async function layoutChecks(page) {
     assert.equal(await page.locator("#report-image").isVisible(), true);
     assert.equal(await page.locator("#open-report-image").isEnabled(), true);
     assert.equal(await page.locator("#retry-report").isDisabled(), true);
+    await page.click('[data-view="monitor"]');
+    assert.equal(await page.locator("#monitor-report-image").isVisible(), true);
+    assert.equal(await page.locator("#monitor-report-view").isEnabled(), true);
     for (const width of [920, 1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 860 });
-      for (const view of ["overview", "scripts", "files", "commands", "settings"]) {
+      for (const view of ["overview", "scripts", "monitor", "files", "commands", "settings"]) {
         await page.click(`[data-view="${view}"]`); await page.waitForTimeout(100);
         assert.deepEqual(await layoutChecks(page), [], `${view} at ${width}`);
         await page.screenshot({ path: path.join(output, `${view}-${width}.png`), fullPage: true });
       }
     }
     assert.deepEqual(errors, []);
-    console.log("PASS: single stop request across controls, slow cleanup states, collection cancellation, script workflow, multi-page local results, offline previews, zoom, desktop/mobile layouts, resolution settings, background minimize, recording states, file selection, escaped filenames, presets; no browser errors");
+    console.log("PASS: resource monitoring, nonblank live charts, process sorting, export states, offline resource reports, single stop request across controls, script workflow, desktop/mobile layouts, recording, transfers; no browser errors");
   } finally { await browser.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

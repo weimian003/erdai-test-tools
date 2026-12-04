@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="styles.css">
   <script defer src="vendor/lucide.js"></script>
   <script defer src="reports.js"></script>
+  <script defer src="monitor.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -17,6 +18,7 @@
     <nav aria-label="主导航">
       <button class="nav-item active" data-view="overview"><i data-lucide="layout-dashboard"></i>测试工作台</button>
       <button class="nav-item" data-view="scripts"><i data-lucide="file-chart-column"></i>脚本测试</button>
+      <button class="nav-item" data-view="monitor"><i data-lucide="cpu"></i>CPU 与内存</button>
       <button class="nav-item" data-view="files"><i data-lucide="folder-sync"></i>文件传输</button>
       <button class="nav-item" data-view="commands"><i data-lucide="terminal"></i>快捷命令</button>
       <button class="nav-item" data-view="settings"><i data-lucide="settings-2"></i>环境与设置</button>
@@ -31,10 +33,10 @@
       <button class="button primary connect-button" id="connect-button"><i data-lucide="plug"></i><span>连接后台</span></button>
       <div class="connection-endpoint" id="connection-endpoint">SSH · 未连接</div>
     </section>
-    <div class="sidebar-footer"><span class="version">V1.0.1</span><button class="icon-button" id="open-logs-side" title="打开本机日志" aria-label="打开本机日志"><i data-lucide="file-text"></i></button></div>
+    <div class="sidebar-footer"><span class="version">V1.2.0</span><button class="icon-button" id="open-logs-side" title="打开本机日志" aria-label="打开本机日志"><i data-lucide="file-text"></i></button></div>
   </aside>
   <main>
-    <header class="topbar"><div><span class="eyebrow">NAVIGATION / TEST OPERATIONS</span><h1 id="view-title">测试工作台</h1></div><div class="topbar-actions"><span class="connection-badge" id="connection-badge"><span class="status-dot"></span>后台未连接</span><button class="icon-button" id="save-settings" title="保存配置" aria-label="保存配置"><i data-lucide="save"></i></button></div></header>
+    <header class="topbar"><div><span class="eyebrow">NAVIGATION / TEST OPERATIONS</span><h1 id="view-title">测试工作台</h1></div><div class="topbar-actions"><span class="connection-badge" id="connection-badge"><span class="status-dot"></span>后台未连接</span><button class="icon-button" id="quick-widget" title="缩小为快捷挂件" aria-label="缩小为快捷挂件"><i data-lucide="panels-top-left"></i></button><button class="icon-button" id="save-settings" title="保存配置" aria-label="保存配置"><i data-lucide="save"></i></button></div></header>
     <div id="bridge-warning" class="notice" hidden>桌面连接不可用</div>
     <div id="closing-banner" class="notice" hidden>正在停止任务并保存录屏…</div>
 
@@ -75,6 +77,18 @@
         <div class="report-canvas" id="report-canvas"><div class="report-empty" id="report-empty"><i data-lucide="image"></i><span id="report-empty-text">暂无图片结果</span></div><img id="report-image" hidden alt="本次脚本生成的测试结果图片"></div>
         <div id="report-image-path" class="report-image-path subtle"></div>
       </section>
+    </section>
+
+    <section class="view" id="view-monitor">
+      <div class="section-title"><h2><i data-lucide="activity"></i>设备资源监控</h2><div class="toolbar"><span id="monitor-status" class="subtle">待机</span><button class="button primary" id="start-monitor" data-needs-connection><i data-lucide="play"></i>开始监控</button><button class="icon-button stop-button" id="stop-monitor" disabled title="结束采样并生成报告" aria-label="停止资源监控"><i data-lucide="square"></i></button></div></div>
+      <div class="monitor-settings"><div><label for="monitor_interval">采样间隔（秒）</label><input type="number" id="monitor_interval" data-setting="monitor_interval" min="0.2" max="60" step="0.2"></div><div><label for="monitor-duration-mode">结束方式</label><select id="monitor-duration-mode"><option value="manual">手动停止</option><option value="timer">定时结束</option></select></div><div id="monitor-duration-field" hidden><label for="monitor_duration">监控时长（秒）</label><input type="number" id="monitor_duration" data-setting="monitor_duration" min="0.1" step="1"></div><label class="check-label"><input type="checkbox" id="monitor_processes" data-setting="monitor_processes">进程与激增诊断</label></div>
+      <details class="monitor-thresholds"><summary>事件阈值</summary><div class="monitor-settings"><div><label for="monitor_cpu_high">整机 CPU（%）</label><input type="number" id="monitor_cpu_high" data-setting="monitor_cpu_high" min="1" max="100" step="1"></div><div><label for="monitor_memory_high">RAM（%）</label><input type="number" id="monitor_memory_high" data-setting="monitor_memory_high" min="1" max="100" step="1"></div><div><label for="monitor_rss_jump">进程 RSS 增长（MiB）</label><input type="number" id="monitor_rss_jump" data-setting="monitor_rss_jump" min="1" step="1"></div></div></details>
+      <div id="monitor-device" class="monitor-device subtle">后台未连接</div>
+      <div class="monitor-metrics"><div><span>整机 CPU</span><strong id="monitor-cpu">--</strong><small id="monitor-iowait">I/O wait --</small></div><div><span>RAM</span><strong id="monitor-memory">--</strong><small id="monitor-memory-size">--</small></div><div><span>Swap</span><strong id="monitor-swap">--</strong><small id="monitor-swap-size">--</small></div><div><span>有效样本</span><strong id="monitor-samples">0</strong><small id="monitor-sample-time">等待采样</small></div></div>
+      <div class="monitor-charts"><section><div class="section-title"><h2>CPU</h2><div class="chart-legend"><span class="cpu-color">使用率</span><span class="wait-color">I/O wait</span></div></div><canvas id="monitor-cpu-chart" aria-label="整机 CPU 实时走势"></canvas></section><section><div class="section-title"><h2>内存</h2><div class="chart-legend"><span class="ram-color">RAM</span><span class="swap-color">Swap</span></div></div><canvas id="monitor-memory-chart" aria-label="RAM 和 Swap 实时走势"></canvas></section></div>
+      <section class="monitor-process-section"><div class="section-title"><h2>进程排行 <span id="monitor-spikes" class="subtle">0 次事件</span></h2><div class="segmented" role="group" aria-label="进程排序"><button id="monitor-sort-cpu" type="button" aria-pressed="true"><i data-lucide="cpu"></i>CPU</button><button id="monitor-sort-memory" type="button" aria-pressed="false"><i data-lucide="memory-stick"></i>内存</button></div></div><div class="monitor-table-wrap"><table class="monitor-table"><thead><tr><th>进程 / PID</th><th>CPU（单核 %）</th><th>RSS（MiB）</th><th>线程</th></tr></thead><tbody id="monitor-process-table"><tr><td colspan="4" class="file-empty">暂无进程样本</td></tr></tbody></table></div></section>
+      <div id="monitor-jobs" class="job-list"></div>
+      <section class="report-section"><div class="section-title"><h2>资源报告</h2><div class="toolbar"><button class="icon-button" id="monitor-report-view" disabled title="打开报告原图" aria-label="打开资源报告原图"><i data-lucide="external-link"></i></button><button class="icon-button" id="monitor-report-folder" disabled title="打开报告和原始数据目录" aria-label="打开资源报告目录"><i data-lucide="folder-open"></i></button></div></div><select id="monitor-report-run" aria-label="选择资源监控报告"><option>暂无报告</option></select><div id="monitor-report-state" class="report-state subtle"></div><div class="report-viewer-toolbar"><span class="subtle">report.png</span><div class="toolbar"><button class="icon-button" id="monitor-report-zoom-out" disabled title="缩小" aria-label="缩小资源报告"><i data-lucide="zoom-out"></i></button><span id="monitor-report-zoom" class="subtle">100%</span><button class="icon-button" id="monitor-report-zoom-in" disabled title="放大" aria-label="放大资源报告"><i data-lucide="zoom-in"></i></button><button class="icon-button" id="monitor-report-fit" disabled title="适应宽度" aria-label="资源报告适应宽度"><i data-lucide="maximize"></i></button></div></div><div class="report-canvas"><div class="report-empty" id="monitor-report-empty"><i data-lucide="chart-no-axes-combined"></i><span>暂无已生成报告</span></div><img id="monitor-report-image" hidden alt="CPU 与内存监控全程报告"></div></section>
     </section>
 
     <section class="view" id="view-files">
