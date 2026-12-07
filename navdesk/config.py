@@ -184,15 +184,19 @@ def checked_recorder_command(settings, helper, state):
 def shell_command(command, settings, use_environment=True):
     if not isinstance(command, str) or not command.strip() or "\x00" in command:
         raise ValueError("命令不能为空或包含空字符")
-    # ROS jobs inherit the same login startup files as a normal SSH terminal.
-    # Disable job control so one PTY Ctrl+C reaches the recorder and its wrapper.
-    lines = ["set -e", "set +m"] if use_environment else ["set -e"]
+    lines = ["set -e"]
     if use_environment:
         lines.append(settings["environment"])
         if settings["domain_id"]:
             lines.append("export ROS_DOMAIN_ID=" + shlex.quote(settings["domain_id"]))
     lines.append(command)
-    return ("exec bash -lic " if use_environment else "bash -lc ") + shlex.quote("\n".join(lines))
+    payload = shlex.quote("\n".join(lines))
+    if not use_environment:
+        return "bash -lc " + payload
+    # Load terminal startup files, then replace the login shell before enabling
+    # errexit: a failing .bash_logout must not overwrite the command's exit code.
+    bootstrap = "set +m\nexec bash -c " + payload
+    return "exec bash -lic " + shlex.quote(bootstrap)
 
 
 def preset_command(preset, settings):

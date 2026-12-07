@@ -1,6 +1,7 @@
 import copy
 import importlib.util
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -15,12 +16,32 @@ import yaml
 
 from navdesk.api import DesktopApi
 from navdesk.config import DEFAULTS, Settings, checked_recorder_command, recording_requirements, shell_command
-from test_core import FakeSFTP
+from test_core import FakeSFTP, remote_payload
 
 SOURCE = Path(__file__).resolve().parents[1] / "scripts/resources/navdesk_recording_check.py"
 SPEC = importlib.util.spec_from_file_location("recording_check", SOURCE)
 check = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(check)
+
+
+def find_gnu_bash():
+    candidates = [shutil.which("bash")]
+    git = shutil.which("git")
+    if git and os.name == "nt":
+        root = Path(git).parent.parent
+        candidates.extend([str(root / "bin/bash.exe"), str(root / "usr/bin/bash.exe")])
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            try:
+                version = subprocess.run([candidate, "--version"], capture_output=True, text=True, timeout=5)
+                if version.returncode == 0 and "GNU bash" in version.stdout:
+                    return candidate
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    return None
+
+
+GNU_BASH = find_gnu_bash()
 
 
 class RecordingCheckTests(unittest.TestCase):
@@ -332,22 +353,39 @@ class RecordingCheckTests(unittest.TestCase):
         command = checked_recorder_command(DEFAULTS, "/deployment/check.py", "/deployment/state.json")
         argv = shlex.split(shell_command(command, DEFAULTS))
         self.assertEqual(argv[:3], ["exec", "bash", "-lic"])
-        payload = argv[3]
+        self.assertTrue(argv[3].startswith("set +m\nexec bash -c "))
+        payload = remote_payload(shell_command(command, DEFAULTS))
         for name in ("RMW_IMPLEMENTATION", "CYCLONEDDS_URI", "ROS_AUTOMATIC_DISCOVERY_RANGE"):
             self.assertNotIn("export " + name + "=", payload)
-        self.assertLess(payload.index("set +m"), payload.index("python3 -u"))
         self.assertLess(payload.index("source /opt/nerva_nav/install/setup.bash"), payload.index("python3 -u"))
         self.assertLess(payload.index("export ROS_DOMAIN_ID=10"), payload.index("python3 -u"))
         self.assertLess(payload.index("preflight"), payload.index("ros2 run nav2_test_recorder"))
         self.assertLess(payload.index("ros2 run nav2_test_recorder"), payload.index(" verify "))
 
-    @unittest.skipUnless(shutil.which("bash"), "Bash is needed for real shell exit-code checks")
+    @unittest.skipUnless(GNU_BASH, "GNU Bash is needed for real shell exit-code checks")
+    def test_login_logout_script_cannot_overwrite_task_exit_codes(self):
+        (self.root / ".bash_logout").write_text("exit 99\n", encoding="utf-8")
+        environment = dict(os.environ, HOME=self.root.as_posix())
+        bash = GNU_BASH
+        control = subprocess.run([bash, "--noprofile", "--norc", "-lic", "exit 75"],
+                                 env=environment, capture_output=True, text=True, timeout=10)
+        self.assertEqual(control.returncode, 99, control.stderr)
+        for code in (0, 74, 75, 130):
+            settings = dict(DEFAULTS, environment="export NAVDESK_TEST_ENV=retained", domain_id="")
+            command = 'printf "%s\\n" "$NAVDESK_TEST_ENV"\nexit ' + str(code)
+            bootstrap = shlex.split(shell_command(command, settings))[-1]
+            result = subprocess.run([bash, "--noprofile", "--norc", "-lic", bootstrap],
+                                    env=environment, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertEqual(result.stdout.strip(), "retained")
+
+    @unittest.skipUnless(GNU_BASH, "GNU Bash is needed for real shell exit-code checks")
     def test_bash_gates_recorder_and_never_hides_failed_verification_after_ctrl_c(self):
         command = checked_recorder_command(DEFAULTS, "/deployment/check.py", "/deployment/state.json")
         for before, record, after, expected in ((74, 0, 0, 74), (0, 130, 75, 75), (0, 130, 0, 130), (0, 1, 0, 1), (0, 0, 0, 0)):
             functions = 'python3() { if [ "$3" = preflight ]; then echo preflight; return ' + str(before) + '; else echo verify; return ' + str(after) + '; fi; }\n'
             functions += 'ros2() { echo recorder; return ' + str(record) + '; }\n'
-            result = subprocess.run([shutil.which("bash"), "-c", "set -e\n" + functions + command], capture_output=True, text=True, timeout=10)
+            result = subprocess.run([GNU_BASH, "-c", "set -e\n" + functions + command], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertEqual("recorder" in result.stdout, before == 0)
             self.assertEqual("verify" in result.stdout, before == 0)

@@ -75,6 +75,11 @@ class FakeSFTP:
         del self.entries[path]
 
 
+def remote_payload(command):
+    args = shlex.split(command)
+    return shlex.split(args[-1])[-1] if args[:3] == ["exec", "bash", "-lic"] else args[-1]
+
+
 class ConfigTests(unittest.TestCase):
     def test_command_prelude_defaults_and_legacy_upgrade(self):
         expected = DEFAULTS["environment"]
@@ -89,8 +94,8 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(upgraded.value["label"], "saved_label")
             self.assertEqual(upgraded.value["fps"], 60)
             self.assertEqual(config.path.read_bytes(), original)
-            self.assertEqual(shlex.split(shell_command("ros2 topic list", upgraded.value))[3],
-                             "set -e\nset +m\n" + expected + "\nexport ROS_DOMAIN_ID=10\nros2 topic list")
+            self.assertEqual(remote_payload(shell_command("ros2 topic list", upgraded.value)),
+                             "set -e\n" + expected + "\nexport ROS_DOMAIN_ID=10\nros2 topic list")
             upgraded.save({"label": "next_label"})
             self.assertEqual(Settings(directory).value["environment"], expected)
 
@@ -98,7 +103,7 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config = Settings(directory)
             self.assertEqual(config.value["domain_id"], "10")
-            command = shlex.split(shell_command("ros2 topic list", config.value))[3]
+            command = remote_payload(shell_command("ros2 topic list", config.value))
             self.assertIn("\nexport ROS_DOMAIN_ID=10\n", command)
             self.assertNotIn("ROS_DOMAIN_ID", shlex.split(shell_command("df -h", config.value, False))[2])
             for domain in ("", "0", "7", "10"):
@@ -156,8 +161,9 @@ class ConfigTests(unittest.TestCase):
         command = "printf '%s' \"it's quoted\""
         argv = shlex.split(shell_command(command, settings))
         self.assertEqual(argv[:3], ["exec", "bash", "-lic"])
-        self.assertIn("export ROS_DOMAIN_ID=7", argv[3])
-        self.assertTrue(argv[3].endswith(command))
+        self.assertTrue(argv[3].startswith("set +m\nexec bash -c "))
+        self.assertIn("export ROS_DOMAIN_ID=7", remote_payload(shell_command(command, settings)))
+        self.assertTrue(remote_payload(shell_command(command, settings)).endswith(command))
         plain = shlex.split(shell_command(command, settings, False))[2]
         self.assertNotIn("source /", plain)
         self.assertNotIn("ROS_DOMAIN_ID", plain)

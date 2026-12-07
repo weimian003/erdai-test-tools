@@ -16,7 +16,7 @@ from navdesk.api import DesktopApi
 from navdesk.config import DEFAULTS
 from navdesk.reports import ReportStore
 from navdesk.ssh import mkdir_remote
-from test_core import FakeSFTP
+from test_core import FakeSFTP, remote_payload
 
 
 def png_bytes():
@@ -56,7 +56,7 @@ class ScriptChannel:
 
     def exec_command(self, command):
         self.client.commands.append(command)
-        payload = shlex.split(command)[-1]
+        payload = remote_payload(command)
         args = shlex.split(payload.splitlines()[-1])
         self.remote_dir = args[args.index("--output-dir") + 1]
         self.output = "脚本监控已启动\n".encode()
