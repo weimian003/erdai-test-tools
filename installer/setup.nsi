@@ -1,18 +1,18 @@
 Unicode true
 RequestExecutionLevel user
-Name "二代测试工具 V1.2.0"
-OutFile "dist\installer\ErDaiTestTools-1.2.0-Setup.exe"
+Name "二代测试工具 V1.2.4"
+OutFile "dist\installer\ErDaiTestTools-1.2.4-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\ErDaiTestTools"
 InstallDirRegKey HKCU "Software\ErDaiTestTools" "InstallDir"
 SetCompressor lzma
 SetDatablockOptimize on
 ShowInstDetails show
 ShowUninstDetails show
-VIProductVersion "1.2.0.0"
+VIProductVersion "1.2.4.0"
 VIAddVersionKey /LANG=2052 "ProductName" "二代测试工具"
 VIAddVersionKey /LANG=2052 "FileDescription" "二代测试工具安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "1.2.0"
-VIAddVersionKey /LANG=2052 "ProductVersion" "1.2.0"
+VIAddVersionKey /LANG=2052 "FileVersion" "1.2.4"
+VIAddVersionKey /LANG=2052 "ProductVersion" "1.2.4"
 VIAddVersionKey /LANG=2052 "LegalCopyright" ""
 
 !include "MUI2.nsh"
@@ -109,7 +109,7 @@ Section "二代测试工具" MainSection
   Call EnsureWebView2
   ClearErrors
   SetOutPath "$INSTDIR"
-  File "dist\v1.2.0\二代测试工具.exe"
+  File "dist\v1.2.4\二代测试工具.exe"
   File "README.md"
   SetOutPath "$INSTDIR\assets"
   File "assets\app-icon.ico"
@@ -135,7 +135,7 @@ Section "二代测试工具" MainSection
   CreateShortcut "$SMPROGRAMS\二代测试工具\卸载二代测试工具.lnk" "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\ErDaiTestTools" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ErDaiTestTools" "DisplayName" "二代测试工具"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ErDaiTestTools" "DisplayVersion" "1.2.0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ErDaiTestTools" "DisplayVersion" "1.2.4"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ErDaiTestTools" "DisplayIcon" "$INSTDIR\assets\app-icon.ico"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ErDaiTestTools" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ErDaiTestTools" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'

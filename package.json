@@ -1,6 +1,6 @@
 {
   "name": "nav-test-desk-dev",
-  "version": "1.2.0",
+  "version": "1.2.5",
   "private": true,
   "devDependencies": {
     "lucide": "^0.468.0",

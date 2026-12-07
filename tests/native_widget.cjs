@@ -22,20 +22,41 @@ const widgetWindow = (windows) => windows.find((window) => window.title.includes
   assert(browser, "Native WebView2 debugger became available");
   const errors = [];
   try {
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    const pages = browser.contexts().flatMap((context) => context.pages());
-    page = pages.find((item) => item.url().includes("index.html"));
-    panel = pages.find((item) => item.url().includes("widget.html"));
+    let pages;
+    const pageDeadline = Date.now() + 15000;
+    while (Date.now() < pageDeadline) {
+      pages = browser.contexts().flatMap((context) => context.pages());
+      page = pages.find((item) => item.url().includes("index.html"));
+      panel = pages.find((item) => item.url().includes("widget.html"));
+      if (page && panel) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
     assert(page && panel, `Both windows loaded: ${pages.map((item) => item.url()).join(", ")}`);
     page.on("pageerror", (error) => errors.push(error.message)); panel.on("pageerror", (error) => errors.push(error.message));
     await page.waitForFunction(() => state.ready); await panel.waitForFunction(() => widget.ready);
-    assert.equal(await page.textContent(".version"), "V1.2.0");
+    assert.equal(await page.textContent(".version"), "V1.2.5");
     assert.equal(widgetWindow(probe()).visible, false, "Widget starts hidden");
     await panel.evaluate(() => pywebview.api.restore("overview"));
     await page.evaluate((output) => { const next = { ...values(), label: "qa_widget", local_output: output, local_results: output + "/widget-resources", screen_resolution: "1080p", fps: 30, sync_screen: false }; populate(next); }, output);
+    assert.equal(await page.inputValue("#environment"), "source /opt/ros/jazzy/setup.bash\nsource /opt/nerva_nav/install/setup.bash");
+    assert.equal(await page.inputValue("#domain_id"), "10");
+    assert.equal(await page.inputValue("#recording_nodes"), "", "Legacy standard-node requirements are migrated for product builds");
+    assert.equal(await page.textContent('label[for="recording_nodes"]'), "附加必需节点（可选）");
     probe("minimize");
-    await panel.waitForFunction(() => widget.data?.settings.label === "qa_widget");
+    await page.waitForTimeout(1000);
     let windows = probe();
+    assert.equal(mainWindow(windows).minimized, true);
+    assert.equal(widgetWindow(windows).visible, false, "Native minimize does not open widget");
+    probe("restore"); await page.waitForTimeout(500);
+    await page.click("#minimize-window"); await page.waitForTimeout(1000);
+    windows = probe();
+    assert.equal(mainWindow(windows).minimized, true);
+    assert.equal(widgetWindow(windows).visible, false, "Normal minimize button does not open widget");
+    probe("restore"); await page.waitForTimeout(500);
+    await page.click("#quick-widget");
+    await panel.waitForFunction(() => widget.data?.settings.label === "qa_widget");
+    assert.equal(await panel.evaluate(() => widget.data.settings.domain_id), "10");
+    windows = probe();
     assert.equal(mainWindow(windows).minimized, true); assert.equal(widgetWindow(windows).visible, true);
     assert.equal(widgetWindow(windows).topmost, true); assert.equal(widgetWindow(windows).toolwindow, true);
     assert.equal(await panel.locator("#navigation").isDisabled(), true);
@@ -56,6 +77,15 @@ const widgetWindow = (windows) => windows.find((window) => window.title.includes
     windows = probe(); assert.equal(mainWindow(windows).minimized, false); assert.equal(mainWindow(windows).visible, true); assert.equal(widgetWindow(windows).visible, false);
     await page.click("#quick-widget"); await panel.waitForFunction(() => widget.data?.visible);
     probe("restore"); await page.waitForTimeout(500); assert.equal(widgetWindow(probe()).visible, false, "Native taskbar restore hides widget");
+    await page.click('[data-view="overview"]');
+    await page.click("#start-screen"); await page.waitForFunction(() => state.screen.status === "recording");
+    await page.click("#minimize-window"); await page.waitForTimeout(1500);
+    windows = probe();
+    assert.equal(mainWindow(windows).minimized, true);
+    assert.equal(widgetWindow(windows).visible, false, "Normal minimize preserves background recording without widget");
+    assert.equal(await page.evaluate(() => state.screen.status), "recording");
+    probe("restore"); await page.waitForTimeout(500);
+    await page.click("#stop-screen"); await page.waitForFunction(() => state.screen.status === "completed", null, { timeout: 20000 });
     fixture = spawn("python", ["-B", path.join(__dirname, "monitor_ssh_fixture.py")], { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     const endpoint = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Loopback fixture did not start")), 10000); let text = "";
@@ -83,7 +113,7 @@ const widgetWindow = (windows) => windows.find((window) => window.title.includes
     assert.equal(await page.evaluate(() => state.closing), undefined);
     await page.click("#stop-screen"); await page.waitForFunction(() => state.screen.status === "completed", null, { timeout: 20000 });
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ result: "PASS", nativeWindows: windows, mp4: saved.path, checks: "topmost tool window, native minimize/restore, drag, offline 1080p recording, loopback CPU/RAM monitor and reports, widget close preserves recording", browserErrors: errors }));
+    console.log(JSON.stringify({ result: "PASS", nativeWindows: windows, mp4: saved.path, checks: "normal/native minimize without widget, explicit widget action, requested command prelude, topmost tool window, restore, drag, offline/background 1080p recording, loopback CPU/RAM monitor and reports, widget close preserves recording", browserErrors: errors }));
   } finally {
     if (page && !page.isClosed()) {
       await page.evaluate(async () => { await pywebview.api.stop_screen(); const result = await pywebview.api.poll(0); for (const job of result.data.jobs.filter(active)) await pywebview.api.stop_job(job.id); }).catch(() => {});

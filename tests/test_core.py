@@ -76,6 +76,44 @@ class FakeSFTP:
 
 
 class ConfigTests(unittest.TestCase):
+    def test_command_prelude_defaults_and_legacy_upgrade(self):
+        expected = DEFAULTS["environment"]
+        legacy = "source /opt/ros/jazzy/setup.bash\nsource /opt/topo_graph_ws/install/setup.bash"
+        with tempfile.TemporaryDirectory() as directory:
+            config = Settings(directory)
+            self.assertEqual(config.value["environment"], expected)
+            config.save({"environment": legacy, "label": "saved_label", "fps": 60})
+            original = config.path.read_bytes()
+            upgraded = Settings(directory)
+            self.assertEqual(upgraded.value["environment"], expected)
+            self.assertEqual(upgraded.value["label"], "saved_label")
+            self.assertEqual(upgraded.value["fps"], 60)
+            self.assertEqual(config.path.read_bytes(), original)
+            self.assertEqual(shlex.split(shell_command("ros2 topic list", upgraded.value))[3],
+                             "set -e\nset +m\n" + expected + "\nexport ROS_DOMAIN_ID=10\nros2 topic list")
+            upgraded.save({"label": "next_label"})
+            self.assertEqual(Settings(directory).value["environment"], expected)
+
+    def test_default_domain_is_ten_and_saved_domain_choices_are_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Settings(directory)
+            self.assertEqual(config.value["domain_id"], "10")
+            command = shlex.split(shell_command("ros2 topic list", config.value))[3]
+            self.assertIn("\nexport ROS_DOMAIN_ID=10\n", command)
+            self.assertNotIn("ROS_DOMAIN_ID", shlex.split(shell_command("df -h", config.value, False))[2])
+            for domain in ("", "0", "7", "10"):
+                with self.subTest(domain=domain):
+                    config.save({"domain_id": domain})
+                    self.assertEqual(Settings(directory).value["domain_id"], domain)
+
+    def test_custom_preludes_are_not_replaced(self):
+        for environment in ("", "source /custom/install/setup.bash",
+                            "source /opt/ros/jazzy/setup.bash\nsource /opt/topo_graph_ws/install/setup.bash\nexport CUSTOM=1"):
+            with self.subTest(environment=environment), tempfile.TemporaryDirectory() as directory:
+                config = Settings(directory)
+                config.save({"environment": environment})
+                self.assertEqual(Settings(directory).value["environment"], environment)
+
     def test_screen_defaults_match_recommended_profile(self):
         expected = {"screen_resolution": "1080p", "fps": 30, "screen_encoder": "auto", "screen_quality": "balanced"}
         with tempfile.TemporaryDirectory() as directory:
@@ -117,9 +155,9 @@ class ConfigTests(unittest.TestCase):
         settings = dict(DEFAULTS, domain_id="7")
         command = "printf '%s' \"it's quoted\""
         argv = shlex.split(shell_command(command, settings))
-        self.assertEqual(argv[:2], ["bash", "-lc"])
-        self.assertIn("export ROS_DOMAIN_ID=7", argv[2])
-        self.assertTrue(argv[2].endswith(command))
+        self.assertEqual(argv[:3], ["exec", "bash", "-lic"])
+        self.assertIn("export ROS_DOMAIN_ID=7", argv[3])
+        self.assertTrue(argv[3].endswith(command))
         plain = shlex.split(shell_command(command, settings, False))[2]
         self.assertNotIn("source /", plain)
         self.assertNotIn("ROS_DOMAIN_ID", plain)
@@ -346,6 +384,22 @@ class ScreenTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_script_commands_respect_explicit_domain_and_environment_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopApi(directory)
+            with patch.object(api, "_require_client"), patch.object(api, "_start_remote", return_value={}) as start:
+                for script_id in ("navigation", "cruise_goal", "cruise_path"):
+                    for domain, use_environment in (("10", True), ("0", True), ("", True), ("10", False)):
+                        with self.subTest(script_id=script_id, domain=domain, use_environment=use_environment):
+                            settings = dict(DEFAULTS, domain_id=domain, local_results=directory)
+                            api._run_script(script_id, settings, use_environment)
+                            arguments = shlex.split(start.call_args.args[0])
+                            if script_id != "navigation" and domain and use_environment:
+                                self.assertEqual(arguments[arguments.index("--domain-id") + 1], domain)
+                            else:
+                                self.assertNotIn("--domain-id", arguments)
+                            self.assertEqual(start.call_args.args[4], use_environment)
+
     def test_minimize_does_not_stop_recording_or_remote_tasks(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

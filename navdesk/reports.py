@@ -3,6 +3,7 @@ import copy
 import io
 import json
 import threading
+import time
 from pathlib import Path
 
 from PIL import Image
@@ -24,6 +25,8 @@ class ReportStore:
         self.lock = threading.RLock()
         self.records = []
         self.warning = ""
+        self._cache = None
+        self._cache_time = 0
         if self.path.exists():
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
@@ -40,6 +43,7 @@ class ReportStore:
             updated = (self.records + [copy.deepcopy(record)])[-100:]
             atomic_json(self.path, updated)
             self.records = updated
+            self._cache = None
             return copy.deepcopy(record)
 
     def update(self, report_id, **values):
@@ -51,6 +55,7 @@ class ReportStore:
             item.update(values)
             atomic_json(self.path, updated)
             self.records = updated
+            self._cache = None
             return copy.deepcopy(item)
 
     def get(self, report_id):
@@ -62,7 +67,32 @@ class ReportStore:
 
     def snapshot(self):
         with self.lock:
-            return copy.deepcopy(list(reversed(self.records)))
+            now = time.monotonic()
+            if self._cache is None or now - self._cache_time >= 5:
+                self._cache = [self._available_report(report) for report in reversed(self.records)]
+                self._cache_time = now
+            return copy.deepcopy(self._cache)
+
+    def invalidate(self):
+        with self.lock:
+            self._cache = None
+
+    def _available_report(self, record):
+        report = copy.deepcopy(record)
+        report.update(images=[], image_indexes=[], missing_images=0, unsafe_images=0)
+        root = Path(record["local_dir"]).resolve()
+        report["local_available"] = root.is_dir()
+        for index, name in enumerate(record.get("images", [])):
+            try:
+                self._image_target(root, name)
+            except FileNotFoundError:
+                report["missing_images"] += 1
+            except ValueError:
+                report["unsafe_images"] += 1
+            else:
+                report["images"].append(name)
+                report["image_indexes"].append(index)
+        return report
 
     def scan_images(self, directory):
         root = Path(directory).resolve()
@@ -81,10 +111,17 @@ class ReportStore:
         if not 0 <= index < len(images) or not isinstance(images[index], str):
             raise ValueError("结果图片页码不存在")
         root = Path(report["local_dir"]).resolve()
-        relative = Path(images[index])
+        return self._image_target(root, images[index])
+
+    def _image_target(self, root, name):
+        if not isinstance(name, str):
+            raise ValueError("本地结果图片路径不安全")
+        relative = Path(name)
         target = root / relative
-        if relative.is_absolute() or not target.resolve().is_relative_to(root) or target.is_symlink() or not target.is_file() or target.suffix.lower() not in IMAGE_SUFFIXES:
-            raise ValueError("本地结果图片不存在或路径不安全")
+        if relative.is_absolute() or not target.resolve().is_relative_to(root) or target.is_symlink() or target.suffix.lower() not in IMAGE_SUFFIXES:
+            raise ValueError("本地结果图片路径不安全")
+        if not target.is_file():
+            raise FileNotFoundError("本地结果图片已删除或移动")
         return target
 
     def image_data(self, report_id, index):

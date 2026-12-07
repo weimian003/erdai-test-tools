@@ -26,7 +26,6 @@ class FloatingWindow:
             resizable=False, hidden=True, frameless=True, easy_drag=False, on_top=True,
             background_color="#ffffff",
         )
-        window.events.minimized += self._on_minimized
         window.events.restored += self._on_restored
         window.events.maximized += self._on_restored
         window.events.closed += self._on_closed
@@ -41,7 +40,7 @@ class FloatingWindow:
         if not isinstance(values, dict):
             raise ValueError("挂件配置必须是对象")
         with self._lock:
-            # Draft form values are validated by the existing action, not saved on minimize.
+            # Draft form values are validated by the existing action, not saved on shrink.
             self._settings = copy.deepcopy({key: values.get(key, self._desktop._settings.value[key]) for key in DEFAULTS})
 
     def _configure(self):
@@ -74,21 +73,20 @@ class FloatingWindow:
             except Exception as error:
                 self._desktop._log("error", f"挂件初始位置设置失败：{error}")
 
-    def _on_minimized(self):
+    def show(self, values):
         with self._lock:
             if self._closed or self._desktop._closing:
-                return
-            try:
-                values = self._main.evaluate_js("window.navdeskWidgetSettings ? window.navdeskWidgetSettings() : null")
-                if values is not None:
-                    self.update_settings(values)
-            except Exception as error:
-                self._desktop._log("error", f"挂件读取当前参数失败，使用上次配置：{error}")
+                raise ValueError("软件正在退出")
+            self.update_settings(values)
+            self._main.minimize()
             self.visible = True
             self._widget.show()
             self._widget.run_js("window.refreshWidget && window.refreshWidget()")
 
     def _on_restored(self):
+        self.hide()
+
+    def hide(self):
         with self._lock:
             if not self._closed:
                 self.visible = False

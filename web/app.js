@@ -98,8 +98,9 @@ function renderControls() {
   $("start-screen").disabled = !state.ready || recordingScreen || state.actions.has("start-screen") || !!state.jobs.find((job) => job.owns_screen && active(job));
   $("stop-screen").disabled = !recordingScreen || state.screen.status === "stopping" || state.actions.has("stop-screen");
   $("open-last-recording").disabled = recordingScreen || !state.screen.path || !state.screen.size_bytes;
-  $("minimize-window").disabled = !state.ready || state.actions.has("minimize-window");
-  $("quick-widget").disabled = !state.ready || state.actions.has("minimize-window");
+  const windowBusy = state.actions.has("minimize-window") || state.actions.has("quick-widget");
+  $("minimize-window").disabled = !state.ready || windowBusy;
+  $("quick-widget").disabled = !state.ready || windowBusy;
   ["fps", "screen_scope", "screen_resolution", "screen_encoder", "screen_quality", "screen_audio", "screen_cursor"].forEach((id) => { $(id).disabled = recordingScreen || state.actions.has("start-screen") || state.actions.has("start-recording"); });
   const isConnecting = state.connecting || state.connection.status === "connecting";
   $("connect-button").disabled = !state.ready || isConnecting || state.actions.has("connect-button");
@@ -253,8 +254,8 @@ bind("stop-recording", async () => { const job = state.jobs.find((item) => item.
 bind("start-screen", async () => { await api("start_screen", values()); toast("电脑录屏已开始"); await poll(); });
 bind("stop-screen", async () => { await api("stop_screen"); await poll(); });
 bind("open-last-recording", () => api("open_recording"));
-bind("minimize-window", () => api("minimize_window", values()));
-bind("quick-widget", () => api("minimize_window", values()), "minimize-window");
+bind("minimize-window", () => api("minimize_window"));
+bind("quick-widget", () => api("show_widget", values()));
 bind("choose-output", async () => { const paths = await choose("folder"); if (paths.length) $("local_output").value = paths[0]; });
 bind("choose-key", async () => { const paths = await choose("key"); if (paths.length) $("private_key").value = paths[0]; });
 bind("open-recordings", () => api("open_local", "recordings"));
@@ -288,7 +289,6 @@ bind("clear-logs", () => { state.logs = []; renderLogs(); });
 function clock() { $("clock").textContent = new Date().toLocaleString("zh-CN", { hour12: false }); }
 clock(); setInterval(clock, 1000); icons(); renderControls();
 window.addEventListener("pywebviewready", initialize);
-window.navdeskWidgetSettings = values;
 window.navdeskShowView = showView;
 if (window.pywebview?.api) initialize();
 setTimeout(() => { if (!state.ready) { $("bridge-warning").hidden = false; $("bridge-warning").textContent = "桌面连接不可用，请通过二代测试工具或启动工具.cmd 打开"; } }, 4000);

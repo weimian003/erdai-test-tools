@@ -16,7 +16,7 @@ from pathlib import Path
 import paramiko
 import webview
 
-from .config import DEFAULTS, Settings, preset_command, recorder_command, remote_path, shell_command
+from .config import DEFAULTS, Settings, checked_recorder_command, preset_command, recorder_command, remote_path, shell_command
 from .reports import ReportStore, SCRIPTS
 from .monitor import ResourceMonitor
 from .screen import ScreenRecorder
@@ -34,7 +34,7 @@ def exposed(method):
         try:
             return {"ok": True, "data": method(self, *args, **kwargs)}
         except paramiko.BadHostKeyException:
-            message = "SSH 主机指纹与已保存的记录不一致，连接已拒绝。请先向管理员核实，工具不会自动覆盖指纹。"
+            message = "SSH 主机指纹与已保存的记录不一致，连接已拒绝。请核实主机，或在环境与设置中开启自动更新指纹。"
         except paramiko.AuthenticationException:
             message = "SSH 认证失败，请检查用户名、密码或私钥口令"
         except Exception as error:
@@ -211,7 +211,8 @@ class DesktopApi:
                     self._client = None
                 self._connection["status"] = "connecting"
             try:
-                client = connect_client(settings, password, self._settings.directory / "known_hosts", approved)
+                client = connect_client(settings, password, self._settings.directory / "known_hosts", approved,
+                    on_host_key_change=lambda identity, old, new: self._log("ssh", f"已自动更新 SSH 主机指纹：{identity}\n旧指纹：{old}\n新指纹：{new}"))
             except UntrustedHost as error:
                 with self._connection_lock:
                     self._connection["status"] = "disconnected"
@@ -281,7 +282,7 @@ class DesktopApi:
                 with self._lock:
                     job["channel"] = channel
                     job["status"] = "stopping" if job["cancel"].is_set() else "running"
-                self._log(name, "$ " + command)
+                self._log(name, "$ " + (full_command if kind == "recorder" else command))
                 decoder = codecs.getincrementaldecoder("utf-8")("replace")
                 interrupted = False
                 notice_at = None
@@ -315,11 +316,16 @@ class DesktopApi:
                         job["status"] = "completed" if code == 0 else "failed"
                         if code != 0:
                             job["error"] = f"远端命令退出码 {code}"
+                            if kind == "recorder" and code in (74, 75):
+                                job["error"] = ("导航录制前检查或录制脚本失败；请查看远端日志并核对环境、话题映射与附加节点要求" if code == 74 else
+                                                "导航录制或数据核验失败，不能认定录到了有效数据；请保留 bag/ 和 session.log")
                     if finalize and code != -1:
                         job["execution_status"] = job["status"]
                         job["status"] = "collecting"
                         job["cancel"].clear()
                 self._log(name, f"远端命令已退出，退出码 {code}；数据保存结果以远端日志为准")
+                if kind == "recorder" and code in (74, 75):
+                    self._log("error", job["error"])
             except Cancelled as error:
                 with self._lock:
                     job.update(status="cancelled", error=str(error))
@@ -355,19 +361,30 @@ class DesktopApi:
             if any(job["kind"] == "recorder" for job in self._active_jobs()):
                 raise ValueError("导航数据已在录制")
             settings = self._settings.save(values)
-            command = recorder_command(settings)
+            recorder_command(settings)
+            source = self._bundle / "scripts/resources/navdesk_recording_check.py"
+            if not source.is_file():
+                raise ValueError("随软件附带的导航录制核验脚本不存在")
+            deployment = posixpath.join(remote_path(settings["remote_scripts"]), "navdesk_recording_checks", uuid.uuid4().hex)
+            helper = posixpath.join(deployment, source.name)
+            command = checked_recorder_command(settings, helper, posixpath.join(deployment, "state.json"))
+            def prepare(client, job):
+                self._log("sftp", "正在上传本次导航录制核验脚本")
+                with self._sftp_slot(job["cancel"]), client.open_sftp() as sftp:
+                    sftp.get_channel().settimeout(20)
+                    upload(sftp, [source], deployment, job["cancel"], lambda done, total, path: None)
             screen_started = False
             if settings["sync_screen"]:
                 self._screen.start(settings["local_output"], settings["label"], settings["fps"], settings["all_screens"], settings["screen_resolution"],
                                    settings["screen_encoder"], settings["screen_quality"], settings["screen_audio"], settings["screen_cursor"])
                 screen_started = True
             try:
-                result = self._start_remote(command, "导航数据录制", "recorder", settings, owns_screen=screen_started)
+                result = self._start_remote(command, "导航数据录制", "recorder", settings, owns_screen=screen_started, prepare=prepare)
             except Exception:
                 if screen_started:
                     self._screen.stop(wait=True)
                 raise
-            self._log("system", "已发起导航录制；ROS 话题是否成功订阅请查看远端输出" + ("；屏幕与导航并行录制，不是硬件时间同步" if screen_started else ""))
+            self._log("system", "已发起导航录制前检查；使用 SSH 交互式登录环境，不强制覆盖 DDS 配置；话题未出现时等待导航数据，停止后核验 bag 消息数" + ("；屏幕与导航并行录制，不是硬件时间同步" if screen_started else ""))
             return result
 
     @exposed
@@ -411,9 +428,13 @@ class DesktopApi:
             "time": datetime.now().astimezone().isoformat(), "host": connection["host"], "port": connection["port"], "username": connection["username"],
             "status": "queued", "remote_dir": remote_dir, "local_root": str(local_root), "local_dir": str(local_root / report_id),
             "images": [], "error": "", "execution_status": None})
-        command = shlex.join([*script["interpreter"], posixpath.join(deployment, source.name),
-                              "--duration", format(settings["script_duration"], ".15f").rstrip("0").rstrip(".") or "0",
-                              "--output-dir", remote_dir])
+        arguments = [*script["interpreter"], posixpath.join(deployment, source.name),
+                     "--duration", format(settings["script_duration"], ".15f").rstrip("0").rstrip(".") or "0",
+                     "--output-dir", remote_dir]
+        # Cruise scripts otherwise auto-detect a domain instead of using the prelude.
+        if environment and settings["domain_id"] and script_id in ("cruise_goal", "cruise_path"):
+            arguments.extend(["--domain-id", settings["domain_id"]])
+        command = shlex.join(arguments)
         def prepare(client, job):
             self._log("sftp", f"正在上传本次测试脚本：{source.name}")
             with self._sftp_slot(job["cancel"]), client.open_sftp() as sftp:
@@ -491,11 +512,19 @@ class DesktopApi:
 
     @exposed
     def report_image(self, report_id, index=0):
-        return self._reports.image_data(report_id, index)
+        try:
+            return self._reports.image_data(report_id, index)
+        except FileNotFoundError:
+            self._reports.invalidate()
+            return {"missing": True}
 
     @exposed
     def open_report_image(self, report_id, index=0):
-        os.startfile(str(self._reports.image_path(report_id, index)))
+        try:
+            os.startfile(str(self._reports.image_path(report_id, index)))
+        except FileNotFoundError:
+            self._reports.invalidate()
+            return {"missing": True}
 
     @exposed
     def open_report_folder(self, report_id):
@@ -550,12 +579,18 @@ class DesktopApi:
         os.startfile(str(path.resolve()))
 
     @exposed
-    def minimize_window(self, values=None):
+    def minimize_window(self):
         if not self._window:
             raise ValueError("本机窗口尚未准备就绪")
-        if self._floating and values is not None:
-            self._floating.update_settings(values)
+        if self._floating:
+            self._floating.hide()
         self._window.minimize()
+
+    @exposed
+    def show_widget(self, values):
+        if not self._window or not self._floating:
+            raise ValueError("快捷挂件尚未准备就绪")
+        self._floating.show(values)
 
     def _start_transfer(self, name, operation):
         client = self._require_client()

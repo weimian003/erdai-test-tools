@@ -10,8 +10,11 @@ from pathlib import Path
 
 DEFAULTS = {
     "host": "", "port": 22, "username": "langyi", "auth": "password",
-    "private_key": "", "environment": "source /opt/ros/jazzy/setup.bash\nsource /opt/topo_graph_ws/install/setup.bash",
-    "domain_id": "", "label": "a2_nav", "remote_output": "/home/langyi/nmpcc_test_runs",
+    "auto_update_host_key": True,
+    "private_key": "", "environment": "source /opt/ros/jazzy/setup.bash\nsource /opt/nerva_nav/install/setup.bash",
+    "domain_id": "10", "label": "a2_nav", "remote_output": "/home/langyi/nmpcc_test_runs",
+    "recording_nodes": "",
+    "recording_topics": "/FollowPath/refiner_timing\n/controller_server/FollowPath/nmpcc_diagnostics",
     "remote_scripts": "/home/langyi/nav_test_tools", "obfuscated": True, "record_cloud": True,
     "local_output": str(Path.home() / "Videos" / "NavTestDesk"), "fps": 30, "all_screens": False,
     "screen_resolution": "1080p", "screen_encoder": "auto", "screen_quality": "balanced", "screen_audio": False, "screen_cursor": True,
@@ -20,8 +23,8 @@ DEFAULTS = {
     "monitor_interval": 1.0, "monitor_duration": 0.0, "monitor_processes": True,
     "monitor_cpu_high": 80.0, "monitor_memory_high": 85.0, "monitor_rss_jump": 128.0,
     "presets": [
-        {"id": "topics", "name": "查看 ROS 话题", "command": "ros2 topic list", "environment": True},
-        {"id": "nodes", "name": "查看 ROS 节点", "command": "ros2 node list", "environment": True},
+        {"id": "topics", "name": "查看 ROS 话题", "command": "ros2 topic list --no-daemon --spin-time 5", "environment": True},
+        {"id": "nodes", "name": "查看 ROS 节点", "command": "ros2 node list --no-daemon --spin-time 5", "environment": True},
         {"id": "disk", "name": "磁盘使用情况", "command": "df -h", "environment": False},
         {"id": "navigation", "name": "导航到点精度", "command": "python3 -u {scripts}/navigation/goal_accuracy_test.py --output-dir {output}/metrics", "environment": True},
         {"id": "cruise_goal", "name": "巡航到点精度", "command": "bash {scripts}/cruise/goal_accuracy.sh --output-dir {output}/metrics", "environment": True},
@@ -52,6 +55,21 @@ class Settings:
         if self.path.exists():
             try:
                 self.value = self.validated(json.loads(self.path.read_text(encoding="utf-8")))
+                # Upgrade only the old bundled prelude; keep user-defined environments.
+                if self.value["environment"].strip().splitlines() in (
+                    ["source /opt/ros/jazzy/setup.bash", "source /opt/topo_graph_ws/install/setup.bash"],
+                    ["source /opt/ros/jazzy/setup.bash", "source /opt/nerva_nav/install/setup.bash"],
+                    ["source /opt/ros/jazzy/setup.bash", "source /opt/nerva_nav/install/setup.bash",
+                     "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp",
+                     "export CYCLONEDDS_URI=file:///opt/driver/common/cyclonedds_remote.xml",
+                     "export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST"],
+                ):
+                    self.value["environment"] = DEFAULTS["environment"]
+                for preset in self.value["presets"]:
+                    if (preset["id"], preset["command"]) in (("topics", "ros2 topic list"), ("nodes", "ros2 node list")):
+                        preset["command"] = next(item["command"] for item in DEFAULTS["presets"] if item["id"] == preset["id"])
+                if self.value["recording_nodes"].strip().splitlines() == ["controller_server", "bt_navigator"]:
+                    self.value["recording_nodes"] = ""
             except (ValueError, TypeError, OSError) as error:
                 self.warning = f"配置读取失败，已使用默认值；原文件未覆盖：{error}"
 
@@ -62,7 +80,7 @@ class Settings:
         for key in DEFAULTS:
             if key in values:
                 merged[key] = values[key]
-        for key in ("host", "username", "private_key", "environment", "domain_id", "label", "remote_output", "remote_scripts", "local_output", "local_results"):
+        for key in ("host", "username", "private_key", "environment", "domain_id", "label", "remote_output", "remote_scripts", "local_output", "local_results", "recording_nodes", "recording_topics"):
             if not isinstance(merged[key], str):
                 raise ValueError(f"{key} 必须是文本")
         merged["port"] = int(merged["port"])
@@ -94,7 +112,7 @@ class Settings:
             raise ValueError("不支持的认证方式")
         if merged["domain_id"] and (not merged["domain_id"].isdigit() or not 0 <= int(merged["domain_id"]) <= 232):
             raise ValueError("ROS_DOMAIN_ID 必须是 0 到 232，或留空")
-        for key in ("obfuscated", "record_cloud", "all_screens", "sync_screen", "screen_audio", "screen_cursor", "monitor_processes"):
+        for key in ("obfuscated", "record_cloud", "all_screens", "sync_screen", "screen_audio", "screen_cursor", "monitor_processes", "auto_update_host_key"):
             if not isinstance(merged[key], bool):
                 raise ValueError(f"{key} 必须是布尔值")
         if not isinstance(merged["presets"], list) or len(merged["presets"]) > 100:
@@ -107,6 +125,7 @@ class Settings:
         if len({item["id"] for item in presets}) != len(presets):
             raise ValueError("快捷命令编号不能重复")
         merged["presets"] = presets
+        recording_requirements(merged)
         return merged
 
     def save(self, values):
@@ -135,16 +154,45 @@ def recorder_command(settings):
     return shlex.join(command)
 
 
+def recording_requirements(settings):
+    result = {}
+    for key in ("recording_nodes", "recording_topics"):
+        names = settings[key].splitlines()
+        names = list(dict.fromkeys(name.strip() for name in names if name.strip()))
+        if (key == "recording_topics" and not names) or len(names) > 100 or any(not re.fullmatch(r"/?[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*", name) for name in names):
+            raise ValueError("录制核验需要 1 到 100 个合法 ROS 话题；附加节点可留空，每行一个")
+        if key == "recording_topics" and any(not name.startswith("/") for name in names):
+            raise ValueError("录制必需话题须使用以 / 开头的完整名称")
+        result[key] = names
+    return result
+
+
+def checked_recorder_command(settings, helper, state):
+    requirements = recording_requirements(settings)
+    preflight = ["python3", "-u", helper, "preflight", "--state", state,
+                 "--output-dir", remote_path(settings["remote_output"]), "--label", settings["label"]]
+    for key, option in (("recording_nodes", "--node"), ("recording_topics", "--topic")):
+        for name in requirements[key]:
+            preflight.extend([option, name])
+    # A caught SIGINT must let Bash reach verification without sending another signal.
+    return "\n".join([shlex.join(preflight), "trap ':' INT", "record_status=0", "verify_status=0",
+                      recorder_command(settings) + " || record_status=$?",
+                      shlex.join(["python3", "-u", helper, "verify", "--state", state]) + " || verify_status=$?",
+                      'if [ "$verify_status" -ne 0 ]; then exit "$verify_status"; fi', 'exit "$record_status"'])
+
+
 def shell_command(command, settings, use_environment=True):
     if not isinstance(command, str) or not command.strip() or "\x00" in command:
         raise ValueError("命令不能为空或包含空字符")
-    lines = ["set -e"]
+    # ROS jobs inherit the same login startup files as a normal SSH terminal.
+    # Disable job control so one PTY Ctrl+C reaches the recorder and its wrapper.
+    lines = ["set -e", "set +m"] if use_environment else ["set -e"]
     if use_environment:
         lines.append(settings["environment"])
         if settings["domain_id"]:
             lines.append("export ROS_DOMAIN_ID=" + shlex.quote(settings["domain_id"]))
     lines.append(command)
-    return "bash -lc " + shlex.quote("\n".join(lines))
+    return ("exec bash -lic " if use_environment else "bash -lc ") + shlex.quote("\n".join(lines))
 
 
 def preset_command(preset, settings):

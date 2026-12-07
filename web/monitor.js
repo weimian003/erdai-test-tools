@@ -15,7 +15,7 @@ function renderMonitorControls() {
   const report = monitorReport(); const image = !!report?.images?.length;
   $("monitor-report-run").disabled = !state.reports.some((item) => item.kind === "monitor");
   $("monitor-report-view").disabled = !image;
-  $("monitor-report-folder").disabled = !report || !["completed", "partial"].includes(report.status);
+  $("monitor-report-folder").disabled = !report || report.local_available === false || !["completed", "partial"].includes(report.status);
   ["monitor-report-zoom-in", "monitor-report-zoom-out", "monitor-report-fit"].forEach((id) => { $(id).disabled = !image || $("monitor-report-image").hidden; });
 }
 function plotMonitor(id, series) {
@@ -59,14 +59,15 @@ async function loadMonitorReport(report, key) {
   $("monitor-report-image").hidden = true; $("monitor-report-empty").hidden = false;
   $("monitor-report-empty").querySelector("span").textContent = "正在读取本地报告";
   try {
-    const image = await api("report_image", report.id, 0);
+    const image = await api("report_image", report.id, reportImageIndex(report, 0));
     if (token !== monitorUI.token) return;
+    if (image.missing) { $("monitor-report-empty").querySelector("span").textContent = "本地报告图片已删除或移动"; renderMonitorControls(); return; }
     $("monitor-report-image").src = image.data;
     $("monitor-report-image").hidden = false; $("monitor-report-empty").hidden = true;
     monitorZoom(100);
   } catch (error) {
     if (token !== monitorUI.token) return;
-    monitorUI.imageKey = ""; $("monitor-report-empty").querySelector("span").textContent = error.message;
+    $("monitor-report-empty").querySelector("span").textContent = error.message;
   }
   renderMonitorControls();
 }
@@ -98,14 +99,14 @@ function renderMonitor() {
   }
   if (monitorUI.reportId) selector.value = monitorUI.reportId;
   const report = monitorReport();
-  $("monitor-report-state").textContent = report?.error || (report?.images?.length ? "report.png · data.zip" : report?.status === "exporting" ? "正在本机生成报告" : "");
+  $("monitor-report-state").textContent = report?.error || reportAvailabilityText(report) || (report?.images?.length ? "report.png · data.zip" : report?.status === "exporting" ? "正在本机生成报告" : "");
   $("monitor-report-state").classList.toggle("error", !!report?.error);
   if (report?.images?.length) {
     const key = `${report.id}:${report.local_dir}:${report.images[0]}`;
     if (key !== monitorUI.imageKey) loadMonitorReport(report, key);
   } else {
     monitorUI.token++; monitorUI.imageKey = ""; $("monitor-report-image").hidden = true; $("monitor-report-empty").hidden = false;
-    $("monitor-report-empty").querySelector("span").textContent = report?.error ? "报告尚未生成，原始数据保留在本机" : report ? "等待采样结束并生成报告" : "暂无已生成报告";
+    $("monitor-report-empty").querySelector("span").textContent = reportAvailabilityText(report) || (report?.error ? "报告尚未生成，原始数据保留在本机" : report ? "等待采样结束并生成报告" : "暂无已生成报告");
   }
   renderMonitorControls();
 }
@@ -115,7 +116,7 @@ window.addEventListener("DOMContentLoaded", () => {
   bind("stop-monitor", async () => { const job = state.jobs.find((item) => item.kind === "monitor" && active(item)); if (job) await stopJob(job.id); });
   $("monitor-report-run").addEventListener("change", () => { monitorUI.reportId = $("monitor-report-run").value; renderMonitor(); });
   bind("monitor-report-folder", () => api("open_report_folder", monitorUI.reportId));
-  bind("monitor-report-view", () => api("open_report_image", monitorUI.reportId, 0));
+  bind("monitor-report-view", async () => { const result = await api("open_report_image", monitorUI.reportId, reportImageIndex(monitorReport(), 0)); if (result?.missing) toast("本地报告图片已删除或移动"); });
   bind("monitor-report-zoom-in", () => monitorZoom(monitorUI.zoom + 25));
   bind("monitor-report-zoom-out", () => monitorZoom(monitorUI.zoom - 25));
   bind("monitor-report-fit", () => monitorZoom(100));

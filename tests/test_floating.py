@@ -20,8 +20,7 @@ class Event:
 class FakeWindow:
     def __init__(self):
         self.events = SimpleNamespace(**{name: Event() for name in ("minimized", "restored", "maximized", "closed", "shown", "closing")})
-        self.show, self.hide, self.restore, self.destroy, self.run_js = (Mock() for _ in range(5))
-        self.evaluate_js = Mock(return_value=None)
+        self.show, self.hide, self.restore, self.destroy, self.run_js, self.minimize = (Mock() for _ in range(6))
 
 
 class FloatingTests(unittest.TestCase):
@@ -33,6 +32,8 @@ class FloatingTests(unittest.TestCase):
         with patch("navdesk.floating.webview.create_window", return_value=self.widget) as factory:
             self.controller = FloatingWindow(self.desktop, self.main)
             self.options = factory.call_args.kwargs
+        self.desktop._window = self.main
+        self.desktop._floating = self.controller
         self.bridge = FloatingApi(self.desktop, self.controller)
 
     def test_widget_is_hidden_fixed_size_topmost_and_frameless(self):
@@ -42,16 +43,21 @@ class FloatingTests(unittest.TestCase):
         self.assertFalse(self.options["resizable"])
         self.assertFalse(self.options["easy_drag"])
         self.assertEqual((self.options["width"], self.options["height"]), (324, 404))
-        self.assertIn(self.controller._on_minimized, self.main.events.minimized.handlers)
+        self.assertEqual(self.main.events.minimized.handlers, [])
         self.assertIn(self.controller._on_restored, self.main.events.restored.handlers)
         self.assertIn(self.controller._on_restored, self.main.events.maximized.handlers)
 
-    def test_minimize_uses_current_form_without_saving_or_stopping(self):
+    def test_widget_action_uses_current_form_without_saving_or_stopping(self):
         values = {**DEFAULTS, "label": "draft_nav", "fps": 60, "password": "never-store-this"}
-        self.main.evaluate_js.return_value = values
-        self.controller._on_minimized()
+        job = self.desktop._new_job("record fixture", "recorder")
+        with patch.object(self.desktop._screen, "stop") as stop:
+            self.assertTrue(self.desktop.show_widget(values)["ok"])
+        self.main.minimize.assert_called_once()
         self.assertTrue(self.controller.visible)
         self.widget.show.assert_called_once()
+        self.widget.run_js.assert_called_once()
+        stop.assert_not_called()
+        self.assertFalse(job["cancel"].is_set())
         self.assertEqual(self.controller.settings()["label"], "draft_nav")
         self.assertNotIn("password", self.controller.settings())
         self.assertFalse(self.desktop._settings.path.exists())
@@ -60,12 +66,33 @@ class FloatingTests(unittest.TestCase):
         returned["presets"].clear()
         self.assertTrue(self.controller.settings()["presets"])
 
-    def test_unavailable_form_preserves_latest_draft(self):
+    def test_invalid_form_does_not_minimize_or_replace_latest_draft(self):
         self.controller.update_settings({**DEFAULTS, "label": "previous_draft"})
-        self.main.evaluate_js.side_effect = RuntimeError("bridge unavailable")
-        self.controller._on_minimized()
-        self.assertTrue(self.controller.visible)
+        self.assertFalse(self.desktop.show_widget(None)["ok"])
+        self.assertFalse(self.controller.visible)
+        self.main.minimize.assert_not_called()
+        self.widget.show.assert_not_called()
         self.assertEqual(self.controller.settings()["label"], "previous_draft")
+
+    def test_normal_minimize_hides_widget_without_saving_or_stopping(self):
+        self.controller.visible = True
+        job = self.desktop._new_job("record fixture", "recorder")
+        with patch.object(self.desktop._screen, "stop") as stop:
+            self.assertTrue(self.desktop.minimize_window()["ok"])
+        self.main.minimize.assert_called_once()
+        self.widget.hide.assert_called_once()
+        self.widget.show.assert_not_called()
+        self.assertFalse(self.controller.visible)
+        self.assertFalse(self.desktop._settings.path.exists())
+        self.assertFalse(job["cancel"].is_set())
+        stop.assert_not_called()
+
+    def test_native_minimize_never_opens_widget(self):
+        self.main.minimize()
+        for handler in self.main.events.minimized.handlers:
+            handler()
+        self.widget.show.assert_not_called()
+        self.assertFalse(self.controller.visible)
 
     def test_restore_hides_widget_and_selects_page_without_stopping(self):
         job = self.desktop._new_job("record fixture", "recorder")
@@ -91,7 +118,7 @@ class FloatingTests(unittest.TestCase):
         self.widget.destroy.assert_called_once()
         self.assertTrue(self.controller._on_widget_closing())
         self.assertFalse(self.controller.visible)
-        self.controller._on_minimized()
+        self.assertFalse(self.desktop.show_widget(DEFAULTS)["ok"])
         self.widget.show.assert_not_called()
 
     def test_hidden_widget_does_not_poll_monitor_or_preview(self):
@@ -149,9 +176,21 @@ class FloatingTests(unittest.TestCase):
             self.assertFalse(self.bridge.execute("screen")["ok"])
         self.assertFalse(self.bridge.execute("unknown")["ok"])
         self.desktop._closing = True
+        self.assertFalse(self.desktop.show_widget(DEFAULTS)["ok"])
+        self.main.minimize.assert_not_called()
+        self.widget.show.assert_not_called()
         with patch.object(self.desktop, "start_screen") as start:
             self.assertFalse(self.bridge.execute("screen")["ok"])
             start.assert_not_called()
+
+    def test_window_actions_require_initialized_windows(self):
+        self.desktop._window = None
+        self.assertFalse(self.desktop.minimize_window()["ok"])
+        self.assertFalse(self.desktop.show_widget(DEFAULTS)["ok"])
+        self.desktop._window = self.main
+        self.desktop._floating = None
+        self.assertFalse(self.desktop.show_widget(DEFAULTS)["ok"])
+        self.main.minimize.assert_not_called()
 
 
 if __name__ == "__main__":

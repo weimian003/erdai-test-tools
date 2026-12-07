@@ -56,7 +56,7 @@ class ScriptChannel:
 
     def exec_command(self, command):
         self.client.commands.append(command)
-        payload = shlex.split(command)[2]
+        payload = shlex.split(command)[-1]
         args = shlex.split(payload.splitlines()[-1])
         self.remote_dir = args[args.index("--output-dir") + 1]
         self.output = "脚本监控已启动\n".encode()

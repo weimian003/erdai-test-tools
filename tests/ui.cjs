@@ -9,15 +9,16 @@ fs.mkdirSync(output, { recursive: true });
 
 async function mockBridge(reportImage) {
   const defaults = {
-    host: "", port: 22, username: "langyi", auth: "password", private_key: "", environment: "source /opt/ros/jazzy/setup.bash\nsource /opt/topo_graph_ws/install/setup.bash",
-    domain_id: "", label: "a2_nav", remote_output: "/home/langyi/nmpcc_test_runs", remote_scripts: "/home/langyi/nav_test_tools", obfuscated: true, record_cloud: true,
+    host: "", port: 22, username: "langyi", auth: "password", private_key: "", auto_update_host_key: true, environment: "source /opt/ros/jazzy/setup.bash\nsource /opt/nerva_nav/install/setup.bash",
+    recording_nodes: "", recording_topics: "/FollowPath/refiner_timing\n/controller_server/FollowPath/nmpcc_diagnostics",
+    domain_id: "10", label: "a2_nav", remote_output: "/home/langyi/nmpcc_test_runs", remote_scripts: "/home/langyi/nav_test_tools", obfuscated: true, record_cloud: true,
     local_output: "C:\\Users\\Tester\\Videos\\NavTestDesk", fps: 30, all_screens: false, sync_screen: true, screen_resolution: "1080p",
     screen_encoder: "auto", screen_quality: "balanced", screen_audio: false, screen_cursor: true,
     local_results: "C:\\Users\\Tester\\Documents\\NavTestDesk\\Reports", script_duration: 0,
     monitor_interval: 1, monitor_duration: 0, monitor_processes: true, monitor_cpu_high: 80, monitor_memory_high: 85, monitor_rss_jump: 128,
     presets: [
-      { id: "topics", name: "查看 ROS 话题", command: "ros2 topic list", environment: true },
-      { id: "nodes", name: "查看 ROS 节点", command: "ros2 node list", environment: true },
+      { id: "topics", name: "查看 ROS 话题", command: "ros2 topic list --no-daemon --spin-time 5", environment: true },
+      { id: "nodes", name: "查看 ROS 节点", command: "ros2 node list --no-daemon --spin-time 5", environment: true },
       { id: "disk", name: "磁盘使用情况", command: "df -h", environment: false },
       { id: "navigation", name: "导航到点精度", command: "python3 -u {scripts}/navigation/goal_accuracy_test.py --output-dir {output}/metrics", environment: true },
       { id: "cruise_goal", name: "巡航到点精度", command: "bash {scripts}/cruise/goal_accuracy.sh --output-dir {output}/metrics", environment: true },
@@ -70,7 +71,7 @@ async function mockBridge(reportImage) {
       return ok(job);
     }
     if (method === "run_script") { const job = { id: "script-job", report_id: "report-1", name: "导航到点精度", kind: "script", status: "running", command: "python3 goal_accuracy_test.py --duration 0", elapsed: 5 }; window.__jobs.unshift(job); window.__reports.unshift({ id: "report-1", name: "导航到点精度", time: "2026-12-03T11:40:00+08:00", status: "running", local_dir: "C:\\reports\\run_1", images: [], error: "" }); return ok(job); }
-    if (method === "report_image") return ok({ name: `details_00${args[1] + 1}.png`, path: `C:\\reports\\run_1\\details_00${args[1] + 1}.png`, dimensions: [1000, 620], data: reportImage });
+    if (method === "report_image") return window.__imageMissing ? ok({ missing: true }) : ok({ name: `details_00${args[1] + 1}.png`, path: `C:\\reports\\run_1\\details_00${args[1] + 1}.png`, dimensions: [1000, 620], data: reportImage });
     if (method === "start_screen") { window.__screen = { status: "recording", frames: 20, elapsed: 1, dimensions: args[0].screen_resolution === "1080p" ? [1920, 1080] : [3840, 2160], fps: args[0].fps, path: "C:\\record.mp4" }; return ok(); }
     if (method === "stop_screen") { window.__screen.status = "completed"; return ok(); }
     if (method === "run_preset") { window.__jobs.unshift({ id: "preset-job", name: "查看 ROS 话题", kind: "command", status: "completed", command: "ros2 topic list", elapsed: 1 }); return ok(); }
@@ -102,6 +103,11 @@ async function layoutChecks(page) {
     const page = await context.newPage(); page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(pathToFileURL(path.resolve(__dirname, "../web/index.html")).href);
     await page.waitForFunction(() => state.ready);
+    assert.equal(await page.inputValue("#environment"), await page.evaluate(() => window.__settings.environment));
+    assert.equal(await page.inputValue("#environment"), "source /opt/ros/jazzy/setup.bash\nsource /opt/nerva_nav/install/setup.bash");
+    assert.equal(await page.inputValue("#recording_nodes"), "");
+    assert.equal(await page.inputValue("#recording_topics"), "/FollowPath/refiner_timing\n/controller_server/FollowPath/nmpcc_diagnostics");
+    assert.equal(await page.inputValue("#domain_id"), "10");
     await page.screenshot({ path: path.join(output, "overview-1280.png"), fullPage: true });
     assert.deepEqual(await layoutChecks(page), []);
     assert.equal(await page.locator("#start-recording").isDisabled(), true);
@@ -112,6 +118,17 @@ async function layoutChecks(page) {
     await page.click("#minimize-window");
     assert.equal(await page.evaluate(() => state.screen.status), "recording");
     assert.equal(await page.evaluate(() => window.__calls.filter((call) => call.method === "minimize_window").length), 1);
+    assert.deepEqual(await page.evaluate(() => window.__calls.find((call) => call.method === "minimize_window").args), []);
+    assert.equal(await page.evaluate(() => window.__calls.filter((call) => call.method === "show_widget").length), 0);
+    await page.fill("#label", "draft_widget");
+    await page.click("#quick-widget");
+    await page.waitForFunction(() => !state.actions.has("quick-widget"));
+    assert.equal(await page.evaluate(() => state.screen.status), "recording");
+    assert.equal(await page.evaluate(() => window.__calls.filter((call) => call.method === "minimize_window").length), 1);
+    assert.equal(await page.evaluate(() => window.__calls.filter((call) => call.method === "show_widget").length), 1);
+    assert.equal(await page.evaluate(() => window.__calls.find((call) => call.method === "show_widget").args[0].label), "draft_widget");
+    assert.equal(await page.evaluate(() => window.__calls.find((call) => call.method === "show_widget").args[0].domain_id), "10");
+    await page.fill("#label", "a2_nav");
     await page.click("#stop-screen"); await page.waitForFunction(() => state.screen.status === "completed");
     await page.fill("#host", "192.168.1.100"); await page.fill("#password", "test-only"); await page.click("#connect-button");
     await page.waitForFunction(() => state.connection.status === "connected");
@@ -218,6 +235,38 @@ async function layoutChecks(page) {
     await page.click('[data-view="monitor"]');
     assert.equal(await page.locator("#monitor-report-image").isVisible(), true);
     assert.equal(await page.locator("#monitor-report-view").isEnabled(), true);
+    await page.click('[data-view="settings"]');
+    assert(await page.locator("#auto_update_host_key").isChecked());
+    await page.uncheck("#auto_update_host_key");
+    assert.equal(await page.evaluate(() => values().auto_update_host_key), false);
+    await page.check("#auto_update_host_key");
+    await page.evaluate(async () => {
+      const report = window.__reports.find((item) => item.id === "report-1");
+      Object.assign(report, { images: ["details_002.png"], image_indexes: [1], missing_images: 1, local_available: true });
+      state.reportId = report.id; state.reportPage = 0; state.reportImageKey = ""; await poll();
+    });
+    await page.click('[data-view="scripts"]');
+    await page.waitForFunction(() => document.getElementById("report-image-path").textContent.includes("details_002"));
+    assert.match(await page.textContent("#report-state"), /已删除或移动/);
+    await page.evaluate(async () => {
+      window.__imageMissing = true;
+      Object.assign(window.__reports.find((item) => item.id === "report-1"), { local_dir: "C:\\reports\\deleted_during_open" });
+      await poll();
+    });
+    await page.waitForFunction(() => document.getElementById("report-empty-text").textContent.includes("已删除或移动"));
+    const callsBeforeDeletedReports = await page.evaluate(() => window.__calls.filter((call) => call.method === "report_image").length);
+    await page.evaluate(async () => {
+      for (const report of window.__reports) Object.assign(report, { images: [], image_indexes: [], missing_images: 2, local_available: false });
+      window.__imageMissing = false; await poll();
+    });
+    await page.waitForTimeout(1700);
+    assert.equal(await page.evaluate(() => window.__calls.filter((call) => call.method === "report_image").length), callsBeforeDeletedReports);
+    assert(await page.locator("#open-report-image").isDisabled());
+    assert(await page.locator("#open-report-folder").isDisabled());
+    await page.click('[data-view="monitor"]');
+    assert(await page.locator("#monitor-report-view").isDisabled());
+    assert(await page.locator("#monitor-report-folder").isDisabled());
+    assert.match(await page.textContent("#monitor-report-empty"), /已删除或移动/);
     for (const width of [920, 1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 860 });
       for (const view of ["overview", "scripts", "monitor", "files", "commands", "settings"]) {

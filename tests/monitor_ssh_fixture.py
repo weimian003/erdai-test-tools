@@ -1,5 +1,6 @@
 """Loopback-only SSH fixture for testing the packaged desktop application."""
 import json
+import argparse
 import queue
 import socket
 import sys
@@ -63,9 +64,13 @@ def serve(connection, key):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=0)
+    args = parser.parse_args()
     key = paramiko.RSAKey.generate(2048)
     with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", args.port))
         listener.listen(5)
         print(json.dumps({"port": listener.getsockname()[1], "fingerprint": engine.fingerprint(key)}), flush=True)
         while True:

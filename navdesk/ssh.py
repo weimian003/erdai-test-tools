@@ -1,8 +1,10 @@
 import base64
 import hashlib
+import hmac
 import os
 import posixpath
 import stat
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -32,30 +34,89 @@ class VerifyHost(paramiko.MissingHostKeyPolicy):
         client.get_host_keys().add(hostname, key.get_name(), key)
 
 
-def connect_client(settings, password, known_hosts, approved=None):
+def _host_matches(name, hostname):
+    if name == hostname:
+        return True
+    if name.startswith("|1|"):
+        return hmac.compare_digest(paramiko.HostKeys.hash_host(hostname, name), name)
+    return False
+
+
+def _save_host_key(path, hostname, key):
+    path = Path(path)
+    lines = []
+    if path.exists():
+        with path.open(encoding="utf-8", newline="") as source:
+            for number, line in enumerate(source, 1):
+                entry = None if not line.strip() or line.lstrip().startswith("#") else paramiko.hostkeys.HostKeyEntry.from_line(line, number)
+                if entry and any(_host_matches(name, hostname) for name in entry.hostnames):
+                    entry.hostnames = [name for name in entry.hostnames if not _host_matches(name, hostname)]
+                    if entry.hostnames:
+                        lines.append(entry.to_line())
+                else:
+                    lines.append(line)
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += "\n"
+    lines.append(paramiko.hostkeys.HostKeyEntry([hostname], key).to_line())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".known-hosts-", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as output:
+            output.writelines(lines)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def connect_client(settings, password, known_hosts, approved=None, on_host_key_change=None):
     if not settings["host"].strip() or not settings["username"].strip():
         raise ValueError("请填写主机地址和用户名")
     if settings["auth"] == "key" and not Path(settings["private_key"]).is_file():
         raise ValueError("请选择有效的 SSH 私钥文件")
-    client = paramiko.SSHClient()
     system_hosts = Path.home() / ".ssh" / "known_hosts"
-    if system_hosts.is_file():
-        client.load_system_host_keys(str(system_hosts))
-    if Path(known_hosts).exists():
-        client.load_host_keys(str(known_hosts))
-    client.set_missing_host_key_policy(VerifyHost(approved))
+    system = paramiko.HostKeys(str(system_hosts)) if system_hosts.is_file() else paramiko.HostKeys()
+    saved = paramiko.HostKeys(str(known_hosts)) if Path(known_hosts).exists() else paramiko.HostKeys()
+    hostname = settings["host"].strip()
+    identity = hostname if settings["port"] == 22 else f"[{hostname}]:{settings['port']}"
+    trusted = saved.lookup(identity) or system.lookup(identity)
+
+    def new_client(keys):
+        result = paramiko.SSHClient()
+        result.set_missing_host_key_policy(VerifyHost(approved))
+        if keys:
+            for name, key in keys.items():
+                result.get_host_keys().add(identity, name, key)
+        return result
+
+    options = dict(
+        hostname=hostname, port=settings["port"], username=settings["username"].strip(),
+        password=password if settings["auth"] == "password" else None,
+        key_filename=settings["private_key"] if settings["auth"] == "key" else None,
+        passphrase=password if settings["auth"] == "key" else None,
+        allow_agent=settings["auth"] == "agent", look_for_keys=settings["auth"] == "agent",
+        timeout=10, auth_timeout=15, banner_timeout=10, channel_timeout=15,
+    )
+    client = new_client(trusted)
+    changed = None
     try:
-        client.connect(
-            hostname=settings["host"].strip(), port=settings["port"], username=settings["username"].strip(),
-            password=password if settings["auth"] == "password" else None,
-            key_filename=settings["private_key"] if settings["auth"] == "key" else None,
-            passphrase=password if settings["auth"] == "key" else None,
-            allow_agent=settings["auth"] == "agent", look_for_keys=settings["auth"] == "agent",
-            timeout=10, auth_timeout=15, banner_timeout=10, channel_timeout=15,
-        )
-        if approved:
-            client.save_host_keys(str(known_hosts))
+        try:
+            client.connect(**options)
+        except paramiko.BadHostKeyException as error:
+            if approved or not settings.get("auto_update_host_key", True):
+                raise
+            client.close()
+            changed = (fingerprint(error.expected_key), fingerprint(error.key))
+            # Retry once, pinned to the newly observed key; a second change is rejected.
+            client = new_client({error.key.get_name(): error.key})
+            try:
+                client.connect(**options)
+            except paramiko.BadHostKeyException as repeated:
+                raise paramiko.SSHException("重连期间 SSH 主机指纹再次变化，已拒绝连接，请核实主机") from repeated
+        if approved or changed:
+            _save_host_key(known_hosts, identity, client.get_transport().get_remote_server_key())
         client.get_transport().set_keepalive(15)
+        if changed and on_host_key_change:
+            on_host_key_change(identity, *changed)
         return client
     except Exception:
         client.close()
