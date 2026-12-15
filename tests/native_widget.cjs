@@ -9,7 +9,7 @@ assert(pid && /^\d+$/.test(pid), "An explicit QA-owned process ID is required");
 const root = path.resolve(__dirname, "..");
 const output = path.join(root, "qa-output");
 const probe = (action = "snapshot") => JSON.parse(execFileSync("python", ["-B", path.join(__dirname, "window_probe.py"), pid, "--action", action], { encoding: "utf8", windowsHide: true }));
-const mainWindow = (windows) => windows.find((window) => window.title === "二代测试工具");
+const mainWindow = (windows) => windows.find((window) => window.title === "ROS测试工具");
 const widgetWindow = (windows) => windows.find((window) => window.title.includes("快捷挂件"));
 
 (async () => {
@@ -34,14 +34,14 @@ const widgetWindow = (windows) => windows.find((window) => window.title.includes
     assert(page && panel, `Both windows loaded: ${pages.map((item) => item.url()).join(", ")}`);
     page.on("pageerror", (error) => errors.push(error.message)); panel.on("pageerror", (error) => errors.push(error.message));
     await page.waitForFunction(() => state.ready); await panel.waitForFunction(() => widget.ready);
-    assert.equal(await page.textContent(".version"), "V1.2.5");
+    assert.equal(await page.textContent(".version"), "V" + require("../package.json").version);
     assert.equal(widgetWindow(probe()).visible, false, "Widget starts hidden");
     await panel.evaluate(() => pywebview.api.restore("overview"));
     await page.evaluate((output) => { const next = { ...values(), label: "qa_widget", local_output: output, local_results: output + "/widget-resources", screen_resolution: "1080p", fps: 30, sync_screen: false }; populate(next); }, output);
     assert.equal(await page.inputValue("#environment"), "source /opt/ros/jazzy/setup.bash\nsource /opt/nerva_nav/install/setup.bash");
     assert.equal(await page.inputValue("#domain_id"), "10");
-    assert.equal(await page.inputValue("#recording_nodes"), "", "Legacy standard-node requirements are migrated for product builds");
-    assert.equal(await page.textContent('label[for="recording_nodes"]'), "附加必需节点（可选）");
+    assert.equal(await page.evaluate(() => values().recording_nodes), "", "Legacy standard-node requirements are migrated for product builds");
+    assert.equal(await page.locator("#recording_nodes, #recording_topics").count(), 0);
     probe("minimize");
     await page.waitForTimeout(1000);
     let windows = probe();

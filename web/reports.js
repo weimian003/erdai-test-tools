@@ -1,6 +1,10 @@
 "use strict";
 const reportStates = { queued: "准备脚本", running: "测试运行中", collecting: "下载结果中", completed: "已保存到本机", partial: "结果可能不完整", failed: "结果收集失败", cancelled: "已取消", stopped: "已停止", unknown: "远端状态未确认" };
 let reportSignature = "";
+function visibleReport(report) {
+  return !!report.images?.length || ["queued", "running", "collecting", "exporting"].includes(report.status) || !(report.missing_images || (report.local_available === false && ["completed", "partial"].includes(report.status)));
+}
+const visibleReports = () => state.reports.filter(visibleReport);
 function selectedReport() { return state.reports.find((report) => report.id === state.reportId); }
 function reportImageIndex(report, page) { return report?.image_indexes?.[page] ?? page; }
 function reportAvailabilityText(report) {
@@ -16,16 +20,17 @@ function durationMode() {
 function renderReportControls() {
   const report = selectedReport(); const count = report?.images?.length || 0;
   const online = state.connection.status === "connected";
-  const scriptName = state.scripts.find((script) => script.id === $("script-choice").value)?.name;
-  const job = state.jobs.find((job) => job.kind === "script" && job.name === scriptName && active(job));
-  $("run-script").disabled = !state.ready || !online || !scriptName || !!job || state.actions.has("run-script");
+  const script = selectedScript();
+  const job = selectedScriptJob();
+  $("run-script").disabled = !state.ready || !online || !script || script.available === false || !!job || state.jobs.some((item) => item.operation === "delete" && active(item)) || state.actions.has("run-script");
   $("stop-script").disabled = !canStop(job) || state.actions.has("stop-script");
   $("stop-script").title = job?.status === "stopping" ? job.execution_status ? "正在取消结果下载" : "等待脚本保存结果" : job?.status === "collecting" ? "取消结果下载" : "停止脚本并收集结果";
-  $("report-run").disabled = !state.reports.length;
+  $("report-run").disabled = !visibleReports().length;
   $("report-page").disabled = !count;
   $("report-prev").disabled = !count || state.reportPage <= 0;
   $("report-next").disabled = !count || state.reportPage >= count - 1;
-  $("retry-report").disabled = !state.ready || !online || report?.local_only || !report?.execution_status || state.jobs.some((job) => job.report_id === state.reportId && active(job)) || state.actions.has("retry-report");
+  $("retry-report").disabled = !state.ready || !online || report?.local_only || (!report?.execution_status && !report?.recoverable) || state.jobs.some((job) => job.report_id === state.reportId && active(job)) || state.actions.has("retry-report");
+  $("retry-report").title = report?.recoverable ? "核验已导出的结果并重新下载" : "重新下载结果";
   $("open-report-folder").disabled = !report || report.local_available === false || !["completed", "partial"].includes(report.status);
   $("open-report-image").disabled = !count || $("report-image").hidden;
   ["report-zoom-in", "report-zoom-out", "report-fit"].forEach((id) => { $(id).disabled = !count || $("report-image").hidden; });
@@ -35,9 +40,10 @@ function renderReports(force = false) {
   const signature = JSON.stringify([state.reports, state.reportId, state.reportPage]);
   if (!force && signature === reportSignature) return;
   reportSignature = signature;
-  if (!state.reportId || !state.reports.some((report) => report.id === state.reportId)) state.reportId = state.reports[0]?.id || null;
-  $("report-count").textContent = state.reports.length;
-  $("report-run").innerHTML = state.reports.length ? state.reports.map((report) => `<option value="${esc(report.id)}">${esc(new Date(report.time).toLocaleString("zh-CN", { hour12: false }))} · ${esc(report.name)} · ${report.images?.length || 0} 张 · ${reportStates[report.status] || esc(report.status)}</option>`).join("") : "<option>暂无结果</option>";
+  const reports = visibleReports();
+  if (!state.reportId || !reports.some((report) => report.id === state.reportId)) { state.reportId = reports[0]?.id || null; state.reportPage = 0; }
+  $("report-count").textContent = reports.length;
+  $("report-run").innerHTML = reports.length ? reports.map((report) => `<option value="${esc(report.id)}">${esc(new Date(report.time).toLocaleString("zh-CN", { hour12: false }))} · ${esc(report.name)} · ${report.images?.length || 0} 张 · ${reportStates[report.status] || esc(report.status)}</option>`).join("") : '<option value="">暂无结果</option>';
   if (state.reportId) $("report-run").value = state.reportId;
   const report = selectedReport(); const images = report?.images || [];
   state.reportPage = Math.min(state.reportPage, Math.max(0, images.length - 1));
@@ -84,15 +90,14 @@ function zoomReport(zoom) {
 function selectReportPage(page) { state.reportPage = page; renderReports(true); }
 window.addEventListener("DOMContentLoaded", () => {
   $("script-duration-mode").addEventListener("change", durationMode);
-  $("script-choice").addEventListener("change", renderReportControls);
+  $("script-choice").addEventListener("change", () => { renderScriptSource(); renderReportControls(); });
   bind("run-script", async () => {
     const job = await api("run_script", $("script-choice").value, values());
     state.reportId = job.report_id; state.reportPage = 0;
     toast("脚本测试已发起"); await poll();
   });
   bind("stop-script", async () => {
-    const name = state.scripts.find((script) => script.id === $("script-choice").value)?.name;
-    const job = state.jobs.find((job) => job.kind === "script" && job.name === name && active(job));
+    const job = selectedScriptJob();
     if (job) await stopJob(job.id);
   });
   $("report-run").addEventListener("change", () => { state.reportId = $("report-run").value; state.reportPage = 0; renderReports(true); });

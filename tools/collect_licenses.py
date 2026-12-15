@@ -39,6 +39,8 @@ def main():
     root = destination.parent
     (destination / "lucide.txt").write_bytes((root / "assets" / "LUCIDE-LICENSE.txt").read_bytes())
     (destination / "wcap.txt").write_bytes((root / "native" / "vendor" / "wcap" / "LICENSE").read_bytes())
+    for name in ("XTERM-LICENSE.txt", "XTERM-FIT-LICENSE.txt"):
+        (destination / name).write_bytes((root / "web" / "vendor" / name).read_bytes())
     (destination / "DEPENDENCIES.txt").write_text("\n".join(notices) + "\n", encoding="utf-8")
     print(f"Collected {len(list(destination.glob('*.txt')))} license and notice files")
 

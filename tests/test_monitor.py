@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import tempfile
 import threading
 import time
@@ -28,7 +29,9 @@ def fixture_text(tick):
             f"cpu0 {100 + tick * 20} 0 {100 + tick * 10} {800 + tick * 70} 0 0 0 0\n"
             "===MONITOR:meminfo===\nMemTotal: 8388608 kB\nMemAvailable: 4194304 kB\nSwapTotal: 1048576 kB\nSwapFree: 524288 kB\n"
             f"===MONITOR:process_start===\n{100 + tick} 0\n===MONITOR:processes===\nCOLLECTOR\t99\n"
-            + process(42) + process(99, True) + f"===MONITOR:process_end===\n{100 + tick + .02} 0\n")
+            + process(42) + process(99, True) + f"===MONITOR:process_end===\n{100 + tick + .02} 0\n"
+            + f"===MONITOR:temperature===\nhwmon\t/sys/class/hwmon/hwmon2/temp1_input\tcoretemp\tPackage id 0\t{45000 + tick * 100}\n"
+            + "===MONITOR:frequency===\npolicy0\t0\t/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_cur_freq\t1800000\n")
 
 
 class ReadChannel:
@@ -64,6 +67,10 @@ class MonitorClient:
         self.active = True
         self.closed = False
         self.before_read = None
+        self.sensor_data = True
+        self.frequency_source = "cpuinfo_cur_freq"
+        self.sudo_result = "1700000\n"
+        self.stdin = []
 
     def get_transport(self):
         return self
@@ -82,13 +89,20 @@ class MonitorClient:
             if self.before_read:
                 self.before_read(self.tick)
             text = fixture_text(self.tick)
+            if not self.sensor_data:
+                text = text.split("===MONITOR:temperature===")[0]
+            text = text.replace("cpuinfo_cur_freq", self.frequency_source)
             self.tick += 1
+        elif command.startswith("sudo "):
+            text = self.sudo_result
         else:
             text = ""
         channel = ReadChannel(text)
         self.channels.append(channel)
         stream = Mock(channel=channel)
-        return Mock(), stream, stream
+        stdin = Mock()
+        self.stdin.append((command, stdin))
+        return stdin, stream, stream
 
     def close(self):
         self.closed = True
@@ -137,7 +151,8 @@ class MonitorTests(unittest.TestCase):
         report = self.finish(self.start())
         self.assertEqual(report["status"], "completed", report.get("error"))
         directory = Path(report["local_dir"])
-        self.assertEqual({path.name for path in directory.iterdir()}, {"report.png", "data.zip"})
+        self.assertEqual({path.name for path in directory.iterdir()}, {"report.png", "summary.md", "data.zip"})
+        self.assertIn("CPU 核心组频率", (directory / "summary.md").read_text(encoding="utf-8"))
         with Image.open(directory / "report.png") as bitmap:
             self.assertEqual(bitmap.size, (2880, 3960))
         with zipfile.ZipFile(directory / "data.zip") as archive:
@@ -147,6 +162,11 @@ class MonitorTests(unittest.TestCase):
             self.assertAlmostEqual(float(rows[0]["cpu_busy_pct"]), 30)
             self.assertAlmostEqual(float(rows[0]["memory_used_pct"]), 50)
             self.assertIn("process_samples.csv", archive.namelist())
+            self.assertGreater(float(rows[0]["temperature_c"]), 45)
+            self.assertEqual(float(rows[0]["cpu_frequency_mhz"]), 1800)
+            summary = json.loads(archive.read("summary.json"))
+            self.assertEqual(summary["metrics"]["cpu_frequency_mhz"]["average"], 1800)
+            self.assertGreater(summary["metrics"]["temperature_c"]["samples"], 0)
         monitor = self.api.poll()["data"]["monitor"]
         self.assertTrue(monitor["processes"])
         self.assertEqual(monitor["processes"][0]["pid"], 42)
@@ -173,6 +193,77 @@ class MonitorTests(unittest.TestCase):
         stop_screen.assert_not_called()
         connect.assert_not_called()
         replace.assert_not_called()
+        self.assertFalse(self.client.closed)
+
+    def test_sudo_frequency_reuses_session_password_only_on_stdin(self):
+        self.client.frequency_source = "scaling_cur_freq"
+        self.api._ssh_password = "frequency-test-secret"
+        with patch.object(engine, "render_reports", side_effect=cheap_report):
+            report = self.finish(self.start())
+        self.assertEqual(report["status"], "completed")
+        row = self.api._monitor.snapshot()["latest"]
+        self.assertEqual(row["cpu_frequency_mhz"], 1700)
+        self.assertEqual(json.loads(row["frequency_readings"])[0]["source"], "cpuinfo_cur_freq")
+        sudo_inputs = [(command, stdin) for command, stdin in self.client.stdin if command.startswith("sudo ")]
+        self.assertGreater(len(sudo_inputs), 1, "Hardware frequency must be refreshed for each sample")
+        for command, stdin in sudo_inputs:
+            self.assertEqual(command, "sudo -S -p '' -- /bin/cat -- /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_cur_freq")
+            stdin.write.assert_called_once_with("frequency-test-secret\n")
+        self.assertNotIn("frequency-test-secret", json.dumps(self.api.poll()))
+        self.assertNotIn("frequency-test-secret", self.api._settings.path.read_text(encoding="utf-8"))
+        self.assertNotIn("frequency-test-secret", self.api._log_path.read_text(encoding="utf-8"))
+        self.assertNotIn("frequency-test-secret", "\n".join(self.client.commands))
+
+    def test_sudo_failure_falls_back_without_repeated_attempts(self):
+        self.client.frequency_source = "scaling_cur_freq"
+        self.client.sudo_result = "sudo denied\n"
+        self.api._ssh_password = "frequency-test-secret"
+        with patch.object(engine, "render_reports", side_effect=cheap_report):
+            report = self.finish(self.start())
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(sum(command.startswith("sudo ") for command in self.client.commands), 1)
+        row = self.api._monitor.snapshot()["latest"]
+        self.assertEqual(row["cpu_frequency_mhz"], 1800)
+        self.assertEqual(json.loads(row["frequency_readings"])[0]["source"], "scaling_cur_freq")
+
+    def test_disabled_sudo_frequency_and_missing_sensors_remain_usable(self):
+        self.client.frequency_source = "scaling_cur_freq"
+        self.settings["monitor_sudo_frequency"] = False
+        with patch.object(engine, "render_reports", side_effect=cheap_report):
+            report = self.finish(self.start())
+        self.assertEqual(report["status"], "completed")
+        self.assertFalse(any(command.startswith("sudo ") for command in self.client.commands))
+        self.client.sensor_data = False
+        with patch.object(engine, "render_reports", side_effect=cheap_report):
+            report = self.finish(self.start())
+        self.assertEqual(report["status"], "completed")
+        row = self.api._monitor.snapshot()["latest"]
+        self.assertEqual(row["temperature_c"], "")
+        self.assertEqual(row["cpu_frequency_mhz"], "")
+        self.assertEqual(row["frequency_readings"], "[]")
+
+    def test_sleep_resume_refreshes_baseline_without_closing_shared_ssh(self):
+        self.settings["monitor_duration"] = 1
+        guard = Mock()
+        guard.resumed_seconds.side_effect = [0, 0, 0, 5, 0] + [0] * 30
+        with patch.object(engine, "WindowsPowerGuard", return_value=guard), patch.object(engine, "render_reports", side_effect=cheap_report):
+            job = self.start()
+            report = self.finish(job)
+        self.assertEqual(report["status"], "completed")
+        self.assertFalse(self.client.closed)
+        guard.start.assert_called_once()
+        guard.close.assert_called_once()
+        history = self.api._monitor.snapshot()["history"]
+        self.assertEqual(history[0]["collection_segment"], 0)
+        self.assertEqual(history[-1]["collection_segment"], 1)
+
+    def test_sleep_guard_is_released_after_initial_read_failure(self):
+        self.client.before_read = Mock(side_effect=RuntimeError("initial failure"))
+        guard = Mock()
+        with patch.object(engine, "WindowsPowerGuard", return_value=guard):
+            report = self.finish(self.start())
+        self.assertEqual(report["status"], "failed")
+        guard.close.assert_called_once()
         self.assertFalse(self.client.closed)
 
     def test_exporting_blocks_duplicate_start_stop_and_disconnect(self):
@@ -240,7 +331,7 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(monitor.history[0]["elapsed_seconds"], 40)
 
     def test_invalid_settings_and_disconnected_start_are_rejected(self):
-        for key, value in [("monitor_interval", 0), ("monitor_duration", -1), ("monitor_cpu_high", 101), ("monitor_memory_high", float("nan")), ("monitor_rss_jump", 0), ("monitor_processes", "true")]:
+        for key, value in [("monitor_interval", 0), ("monitor_duration", -1), ("monitor_cpu_high", 101), ("monitor_memory_high", float("nan")), ("monitor_rss_jump", 0), ("monitor_processes", "true"), ("monitor_sudo_frequency", "true")]:
             with self.subTest(key=key):
                 self.assertFalse(self.api.start_monitor(dict(self.settings, **{key: value}))["ok"])
         self.assertFalse(self.api._active_jobs())

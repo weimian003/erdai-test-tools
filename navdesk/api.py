@@ -1,46 +1,84 @@
 import codecs
 import copy
+import contextvars
 import functools
+import json
 import os
 import posixpath
 import re
 import shlex
 import stat
+import sys
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
+from importlib.metadata import version
 from pathlib import Path
 
 import paramiko
 import webview
 
-from .config import DEFAULTS, Settings, checked_recorder_command, preset_command, recorder_command, remote_path, shell_command
-from .reports import ReportStore, SCRIPTS
+from .config import DEFAULTS, Settings, checked_recorder_command, expand_command, preset_command, recorder_command, remote_path, shell_command
+from . import APP_NAME, VERSION
+from .credentials import CredentialStore
+from .reports import ReportStore, SCRIPTS, UNCONFIRMED_EXIT_ERROR, recoverable_report
 from .monitor import ResourceMonitor
 from .screen import ScreenRecorder
-from .ssh import Cancelled, UntrustedHost, connect_client, download, fingerprint, upload
+from .ssh import Cancelled, UntrustedHost, connect_client, delete_remote_plan, download, fingerprint, open_transfer_sftp, remote_delete_plan, remote_manifest, upload
+from .terminal import TerminalSession
+from .scripts import ScriptStore
 
 
 ACTIVE = {"queued", "running", "stopping", "collecting", "exporting"}
 REMOTE_STOP_NOTICE_SECONDS = 30
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+LOG_VIEW = contextvars.ContextVar("navdesk_log_view", default=None)
+API_VIEWS = {
+    **dict.fromkeys(("run_script", "retry_report", "save_test_script", "remove_test_script", "list_test_scripts", "report_image", "open_report_folder", "open_report_image"), "scripts"),
+    **dict.fromkeys(("start_monitor",), "monitor"),
+    **dict.fromkeys(("run_preset", "run_command", "open_terminal", "read_terminal", "write_terminal", "resize_terminal", "close_terminal"), "commands"),
+    **dict.fromkeys(("list_remote", "download_path", "upload_paths", "prepare_remote_delete", "delete_remote", "choose_path"), "files"),
+    "save_settings": "settings",
+}
+
+
+@contextmanager
+def log_scope(view):
+    token = LOG_VIEW.set(view or LOG_VIEW.get())
+    try:
+        yield
+    finally:
+        LOG_VIEW.reset(token)
 
 
 def exposed(method):
     @functools.wraps(method)
     def wrapped(self, *args, **kwargs):
-        try:
-            return {"ok": True, "data": method(self, *args, **kwargs)}
-        except paramiko.BadHostKeyException:
-            message = "SSH 主机指纹与已保存的记录不一致，连接已拒绝。请核实主机，或在环境与设置中开启自动更新指纹。"
-        except paramiko.AuthenticationException:
-            message = "SSH 认证失败，请检查用户名、密码或私钥口令"
-        except Exception as error:
-            message = str(error) or type(error).__name__
-        self._log("error", message)
-        return {"ok": False, "error": message}
+        view = API_VIEWS.get(method.__name__)
+        if method.__name__ == "choose_path" and args:
+            view = "scripts" if args[0] == "script" else "overview" if args[0] == "key" else "files"
+        if method.__name__ == "stop_job" and args and isinstance(args[0], str) and hasattr(self, "_jobs"):
+            kind = self._jobs.get(args[0], {}).get("kind")
+            view = {"script": "scripts", "monitor": "monitor", "command": "commands", "transfer": "files", "recorder": "overview"}.get(kind)
+        if method.__name__ in ("report_image", "open_report_folder", "open_report_image") and args and isinstance(args[0], str) and hasattr(self, "_reports"):
+            try:
+                if self._reports.get(args[0]).get("kind") == "monitor":
+                    view = "monitor"
+            except ValueError:
+                pass
+        with log_scope(view):
+            try:
+                return {"ok": True, "data": method(self, *args, **kwargs)}
+            except paramiko.BadHostKeyException:
+                message = "SSH 主机指纹与已保存的记录不一致，连接已拒绝。请核实主机，或在环境与设置中开启自动更新指纹。"
+            except paramiko.AuthenticationException:
+                message = "SSH 认证失败，请检查用户名、密码或私钥口令"
+            except Exception as error:
+                message = str(error) or type(error).__name__
+            self._log("error", message)
+            return {"ok": False, "error": message}
     return wrapped
 
 
@@ -53,6 +91,10 @@ class DesktopApi:
         self._operation_lock = threading.RLock()
         self._transfer_lock = threading.Lock()
         self._client = None
+        self._ssh_password = None
+        self._terminal = None
+        self._credentials = CredentialStore()
+        self._scripts = ScriptStore(self._settings.directory, self._bundle)
         self._window = None
         self._floating = None
         self._connection = {"status": "disconnected", "host": "", "port": None, "username": "", "fingerprint": ""}
@@ -62,17 +104,20 @@ class DesktopApi:
         self._closing = False
         self._allow_close = False
         self._pending_trust = None
+        self._pending_delete = None
         logs = self._settings.directory / "logs"
         logs.mkdir(exist_ok=True)
         self._log_path = logs / (datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".log")
-        self._screen = ScreenRecorder(self._log, self._bundle)
+        self._screen = ScreenRecorder(lambda source, message: self._log(source, message, "overview"), self._bundle)
         self._reports = ReportStore(self._settings.directory)
-        self._monitor = ResourceMonitor(self._log, self._reports)
-        self._log("system", "二代测试工具已就绪")
+        self._monitor = ResourceMonitor(lambda source, message: self._log(source, message, "monitor"), self._reports)
+        self._log("system", f"{APP_NAME}已就绪")
         if self._settings.warning:
             self._log("error", self._settings.warning)
         if self._reports.warning:
             self._log("error", self._reports.warning)
+        if self._scripts.warning:
+            self._log("error", self._scripts.warning, "scripts")
 
     @contextmanager
     def _sftp_slot(self, cancel):
@@ -86,13 +131,14 @@ class DesktopApi:
         finally:
             self._transfer_lock.release()
 
-    def _log(self, source, message):
+    def _log(self, source, message, view=None):
         text = ANSI.sub("", str(message)).replace("\r", "")
         if not text:
             return
         with self._lock:
             self._sequence += 1
-            event = {"id": self._sequence, "time": datetime.now().strftime("%H:%M:%S"), "source": source, "text": text}
+            view = view or LOG_VIEW.get() or {"terminal": "commands", "sftp": "files", "results": "scripts", "CPU 与内存监控": "monitor"}.get(source, "overview")
+            event = {"id": self._sequence, "time": datetime.now().strftime("%H:%M:%S"), "source": source, "text": text, "view": view}
             self._events.append(event)
             self._events = self._events[-1500:]
             try:
@@ -100,6 +146,12 @@ class DesktopApi:
                     stream.write(f"[{event['time']}] [{source}] {text}\n")
             except OSError:
                 pass
+
+    def _logged_worker(self, worker, view):
+        def run():
+            with log_scope(view):
+                worker()
+        return run
 
     def _require_client(self):
         with self._connection_lock:
@@ -134,12 +186,98 @@ class DesktopApi:
     def bootstrap(self):
         return {"settings": copy.deepcopy(self._settings.value), "config_dir": str(self._settings.directory),
                 "log_path": str(self._log_path), "warning": self._settings.warning,
-                "scripts": [{"id": key, **value} for key, value in SCRIPTS.items()]}
+                "about": {"name": APP_NAME, "version": VERSION, "edition": "便携版" if getattr(sys, "frozen", False) else "源码运行",
+                          "platform": "Windows x64", "python": sys.version.split()[0], "ssh": paramiko.__version__,
+                          "webview": version("pywebview")},
+                "scripts": self._scripts.snapshot(), "recording_command_default": DEFAULTS["recording_command"]}
+
+    @exposed
+    def list_test_scripts(self):
+        return self._scripts.snapshot()
+
+    @exposed
+    def save_test_script(self, definition, source_path=""):
+        with self._operation_lock:
+            if not isinstance(definition, dict):
+                raise ValueError("测试脚本配置必须为对象")
+            if definition.get("id") and any(job.get("script_id") == definition["id"] for job in self._active_jobs()):
+                raise ValueError("请先结束该脚本测试并完成结果收集，再修改脚本")
+            script_id = self._scripts.save(definition, source_path)
+            self._log("scripts", "已保存测试脚本：" + self._scripts.get(script_id)["name"])
+            return {"scripts": self._scripts.snapshot(), "selected": script_id}
+
+    @exposed
+    def remove_test_script(self, script_id):
+        with self._operation_lock:
+            if any(job.get("script_id") == script_id for job in self._active_jobs()):
+                raise ValueError("请先结束该脚本测试并完成结果收集")
+            script = self._scripts.get(script_id)
+            self._scripts.remove(script_id)
+            self._log("scripts", ("已恢复内置脚本：" if script["builtin"] else "已删除测试脚本：") + script["name"])
+            return {"scripts": self._scripts.snapshot(), "selected": script_id if script["builtin"] else "navigation"}
+
+    @exposed
+    def open_terminal(self, values, environment=True, cols=100, rows=24):
+        with self._operation_lock:
+            if self._closing:
+                raise ValueError("程序正在退出")
+            client = self._require_client()
+            if self._terminal and self._terminal.active:
+                return self._terminal.read(0)
+            if not isinstance(environment, bool):
+                raise ValueError("加载环境选项无效")
+            settings = self._settings.validated(values)
+            prelude = settings["environment"].strip() if environment else ""
+            if environment and settings["domain_id"]:
+                prelude += "\nexport ROS_DOMAIN_ID=" + shlex.quote(settings["domain_id"])
+            if self._terminal:
+                self._terminal.close()
+            self._terminal = TerminalSession(client, cols, rows, prelude.strip())
+            self._log("terminal", "SSH 终端已打开")
+            return self._terminal.read()
+
+    def _terminal_session(self, session_id):
+        session = self._terminal
+        if not session or session.id != session_id:
+            raise ValueError("终端会话已失效，请重新打开")
+        return session
+
+    @exposed
+    def read_terminal(self, session_id, cursor=0):
+        return self._terminal_session(session_id).read(cursor)
+
+    @exposed
+    def write_terminal(self, session_id, text):
+        self._terminal_session(session_id).send(text)
+
+    @exposed
+    def resize_terminal(self, session_id, cols, rows):
+        self._terminal_session(session_id).resize(cols, rows)
+
+    @exposed
+    def close_terminal(self, session_id):
+        with self._operation_lock:
+            self._terminal_session(session_id).close()
+            self._log("terminal", "SSH 终端已关闭")
+
+    def _close_terminal(self):
+        if self._terminal:
+            self._terminal.close()
 
     @exposed
     def save_settings(self, values):
         with self._operation_lock:
-            return self._settings.save(values)
+            settings = self._settings.save(values)
+            if not settings["remember_password"]:
+                self._credentials.delete(settings)
+            return settings
+
+    @exposed
+    def password_status(self, values):
+        settings = self._settings.validated(values)
+        saved = bool(settings["auth"] == "password" and settings["remember_password"] and settings["host"].strip()
+                     and settings["username"].strip() and self._credentials.get(settings))
+        return {"saved": saved}
 
     @exposed
     def poll(self, cursor=0):
@@ -148,6 +286,8 @@ class DesktopApi:
                 if self._connection["status"] == "connected":
                     self._log("error", "SSH 已断开；若远端正在录制，需要重新连接确认其状态")
                 self._connection["status"] = "disconnected"
+                self._ssh_password = None
+                self._close_terminal()
             connection = dict(self._connection)
         with self._lock:
             events = [event for event in self._events if event["id"] > int(cursor)]
@@ -176,6 +316,7 @@ class DesktopApi:
                 raise
             job.update(report_id=report_id, path=record["local_dir"])
             self._monitor.prepare(job, record)
+            password = self._ssh_password
             def set_status(status, error=""):
                 with self._lock:
                     if job["cancel"].is_set() and status in ("queued", "running"):
@@ -183,7 +324,7 @@ class DesktopApi:
                     job.update(status=status, error=error)
             def worker():
                 try:
-                    self._monitor.run(client, job, record, settings, set_status)
+                    self._monitor.run(client, job, record, settings, set_status, password=password)
                 except Exception as error:
                     set_status("failed", str(error))
                     self._monitor.update(status="failed", error=str(error))
@@ -191,7 +332,7 @@ class DesktopApi:
                 finally:
                     with self._lock:
                         job["elapsed"] = time.monotonic() - job["started"]
-            job["thread"] = threading.Thread(target=worker, daemon=True, name="monitor-" + job["id"])
+            job["thread"] = threading.Thread(target=self._logged_worker(worker, "monitor"), daemon=True, name="monitor-" + job["id"])
             job["thread"].start()
             return self._job_snapshot(job)
 
@@ -205,7 +346,11 @@ class DesktopApi:
             trust_identity = (settings["host"].strip(), settings["port"], approved)
             if approved and trust_identity != self._pending_trust:
                 raise ValueError("主机信任请求已失效，请重新连接并核对指纹")
+            if settings["auth"] == "password" and settings["remember_password"] and not password:
+                password = self._credentials.get(settings) or ""
             with self._connection_lock:
+                self._close_terminal()
+                self._ssh_password = None
                 if self._client:
                     self._client.close()
                     self._client = None
@@ -225,12 +370,22 @@ class DesktopApi:
                 raise
             with self._connection_lock:
                 self._client = client
+                self._ssh_password = password if settings["auth"] == "password" else None
                 self._connection = {"status": "connected", "host": settings["host"], "port": settings["port"], "username": settings["username"],
                                     "fingerprint": fingerprint(client.get_transport().get_remote_server_key())}
             self._pending_trust = None
             self._settings.save(settings)
+            warning = ""
+            try:
+                if settings["auth"] == "password" and settings["remember_password"]:
+                    self._credentials.set(settings, password)
+                elif not settings["remember_password"]:
+                    self._credentials.delete(settings)
+            except (OSError, ValueError) as error:
+                warning = f"SSH 已连接，但密码保存设置未完成：{error}"
+                self._log("error", warning)
             self._log("ssh", f"已连接 {settings['username']}@{settings['host']}:{settings['port']}")
-            return {"trust_required": False, "connection": dict(self._connection)}
+            return {"trust_required": False, "connection": dict(self._connection), "warning": warning}
 
     @exposed
     def disconnect(self):
@@ -238,9 +393,11 @@ class DesktopApi:
             if self._active_jobs():
                 raise ValueError("请先停止远端任务并完成传输，再断开连接")
             with self._connection_lock:
+                self._close_terminal()
                 if self._client:
                     self._client.close()
                 self._client = None
+                self._ssh_password = None
                 self._connection["status"] = "disconnected"
             self._log("ssh", "SSH 已主动断开")
 
@@ -256,16 +413,21 @@ class DesktopApi:
                  "size": item.st_size, "modified": item.st_mtime} for item in items
             ], key=lambda item: (not item["directory"], item["name"].casefold()))}
 
-    def _start_remote(self, command, name, kind, settings, environment=True, owns_screen=False, prepare=None, finalize=None, report_id=None, script_id=None):
+    def _start_remote(self, command, name, kind, settings, environment=True, owns_screen=False, prepare=None, finalize=None, report_id=None, script_id=None, duration=0, remote_paths=None, exit_status_path=None):
+        self._require_no_delete()
         client = self._require_client()
-        full_command = shell_command(command, settings, environment)
+        full_command = shell_command(command, settings, environment, protect_interrupt=kind == "script", exit_status_path=exit_status_path)
+        recording_output = remote_path(settings["remote_output"]) if kind == "recorder" else None
         job = self._new_job(name, kind)
         job["command"] = command
         job["owns_screen"] = owns_screen
+        if recording_output is not None:
+            job["remote_output"] = recording_output
         if report_id:
             job["report_id"] = report_id
         if script_id:
             job["script_id"] = script_id
+        job["remote_paths"] = list(remote_paths or [])
         def worker():
             channel = None
             try:
@@ -286,7 +448,12 @@ class DesktopApi:
                 decoder = codecs.getincrementaldecoder("utf-8")("replace")
                 interrupted = False
                 notice_at = None
+                deadline = time.monotonic() + duration if duration > 0 else None
                 while True:
+                    if deadline is not None and time.monotonic() >= deadline and not job["cancel"].is_set():
+                        job["cancel"].set()
+                        self._log(name, "测试时长已到，等待脚本停止并保存结果")
+                        deadline = None
                     if job["cancel"].is_set() and not interrupted:
                         channel.sendall(b"\x03")
                         interrupted = True
@@ -305,18 +472,27 @@ class DesktopApi:
                         time.sleep(0.05)
                 self._log(name, decoder.decode(b"", final=True))
                 code = channel.recv_exit_status()
+                if code == -1 and exit_status_path:
+                    try:
+                        saved_code = self._read_remote_exit_status(client, exit_status_path)
+                    except Exception as error:
+                        saved_code = None
+                        self._log(name, f"未能读取本次脚本收尾状态：{error}")
+                    if saved_code is not None:
+                        code = saved_code
+                        self._log(name, f"SSH 未返回退出码；已从本次脚本收尾记录核验退出码 {code}")
                 with self._lock:
                     job["exit_code"] = code
                     if code == -1:
                         job["status"] = "failed"
-                        job["error"] = "远端未返回退出状态，不能确认数据已保存"
+                        job["error"] = UNCONFIRMED_EXIT_ERROR
                     elif interrupted and code in (0, 130, 143):
                         job["status"] = "stopped"
                     else:
                         job["status"] = "completed" if code == 0 else "failed"
                         if code != 0:
                             job["error"] = f"远端命令退出码 {code}"
-                            if kind == "recorder" and code in (74, 75):
+                            if kind == "recorder" and code in (74, 75) and (settings.get("recording_mode") != "custom" or settings.get("recording_verify")):
                                 job["error"] = ("导航录制前检查或录制脚本失败；请查看远端日志并核对环境、话题映射与附加节点要求" if code == 74 else
                                                 "导航录制或数据核验失败，不能认定录到了有效数据；请保留 bag/ 和 session.log")
                     if finalize and code != -1:
@@ -324,7 +500,7 @@ class DesktopApi:
                         job["status"] = "collecting"
                         job["cancel"].clear()
                 self._log(name, f"远端命令已退出，退出码 {code}；数据保存结果以远端日志为准")
-                if kind == "recorder" and code in (74, 75):
+                if kind == "recorder" and code in (74, 75) and (settings.get("recording_mode") != "custom" or settings.get("recording_verify")):
                     self._log("error", job["error"])
             except Cancelled as error:
                 with self._lock:
@@ -350,41 +526,49 @@ class DesktopApi:
                         self._log("error", f"{name}结果收集失败：{error}")
                 with self._lock:
                     job["elapsed"] = time.monotonic() - job["started"]
-        job["thread"] = threading.Thread(target=worker, name="ssh-" + job["id"], daemon=True)
+        view = {"recorder": "overview", "script": "scripts", "command": "commands"}[kind]
+        job["thread"] = threading.Thread(target=self._logged_worker(worker, view), name="ssh-" + job["id"], daemon=True)
         job["thread"].start()
         return self._job_snapshot(job)
 
     @exposed
     def start_recording(self, values):
         with self._operation_lock:
+            self._require_no_delete()
             self._require_client()
             if any(job["kind"] == "recorder" for job in self._active_jobs()):
                 raise ValueError("导航数据已在录制")
             settings = self._settings.save(values)
-            recorder_command(settings)
-            source = self._bundle / "scripts/resources/navdesk_recording_check.py"
-            if not source.is_file():
-                raise ValueError("随软件附带的导航录制核验脚本不存在")
-            deployment = posixpath.join(remote_path(settings["remote_scripts"]), "navdesk_recording_checks", uuid.uuid4().hex)
-            helper = posixpath.join(deployment, source.name)
-            command = checked_recorder_command(settings, helper, posixpath.join(deployment, "state.json"))
-            def prepare(client, job):
-                self._log("sftp", "正在上传本次导航录制核验脚本")
-                with self._sftp_slot(job["cancel"]), client.open_sftp() as sftp:
-                    sftp.get_channel().settimeout(20)
-                    upload(sftp, [source], deployment, job["cancel"], lambda done, total, path: None)
+            command = recorder_command(settings)
+            verify = settings["recording_mode"] == "builtin" or settings["recording_verify"]
+            prepare = None
+            remote_paths = [settings["remote_output"]]
+            if verify:
+                source = self._bundle / "scripts/resources/navdesk_recording_check.py"
+                if not source.is_file():
+                    raise ValueError("随软件附带的导航录制核验脚本不存在")
+                deployment = posixpath.join(remote_path(settings["remote_scripts"]), "navdesk_recording_checks", uuid.uuid4().hex)
+                remote_paths.append(deployment)
+                helper = posixpath.join(deployment, source.name)
+                command = checked_recorder_command(settings, helper, posixpath.join(deployment, "state.json"))
+                def prepare(client, job):
+                    self._log("sftp", "正在上传本次导航录制核验脚本")
+                    with self._sftp_slot(job["cancel"]), client.open_sftp() as sftp:
+                        sftp.get_channel().settimeout(20)
+                        upload(sftp, [source], deployment, job["cancel"], lambda done, total, path: None)
             screen_started = False
             if settings["sync_screen"]:
                 self._screen.start(settings["local_output"], settings["label"], settings["fps"], settings["all_screens"], settings["screen_resolution"],
                                    settings["screen_encoder"], settings["screen_quality"], settings["screen_audio"], settings["screen_cursor"])
                 screen_started = True
             try:
-                result = self._start_remote(command, "导航数据录制", "recorder", settings, owns_screen=screen_started, prepare=prepare)
+                result = self._start_remote(command, "导航数据录制", "recorder", settings, owns_screen=screen_started, prepare=prepare, remote_paths=remote_paths)
             except Exception:
                 if screen_started:
                     self._screen.stop(wait=True)
                 raise
-            self._log("system", "已发起导航录制前检查；使用 SSH 交互式登录环境，不强制覆盖 DDS 配置；话题未出现时等待导航数据，停止后核验 bag 消息数" + ("；屏幕与导航并行录制，不是硬件时间同步" if screen_started else ""))
+            notice = "已发起导航录制前检查；使用 SSH 交互式登录环境，不强制覆盖 DDS 配置；话题未出现时等待导航数据，停止后核验 bag 消息数" if verify else "已发起自定义导航录制；未启用默认 bag 核验，数据有效性以远端脚本输出为准"
+            self._log("system", notice + ("；屏幕与导航并行录制，不是硬件时间同步" if screen_started else ""), "overview")
             return result
 
     @exposed
@@ -408,33 +592,35 @@ class DesktopApi:
             settings = self._settings.save(values)
             return self._run_script(script_id, settings)
 
-    def _run_script(self, script_id, settings, environment=True):
+    def _run_script(self, script_id, settings, environment=None):
+        self._require_no_delete()
         self._require_client()
-        if script_id not in SCRIPTS:
-            raise ValueError("测试脚本不存在")
-        script = SCRIPTS[script_id]
-        if any(job["name"] == script["name"] for job in self._active_jobs()):
+        script = self._scripts.get(script_id)
+        if environment is None:
+            environment = script["environment"]
+        if any(job.get("script_id") == script_id for job in self._active_jobs()):
             raise ValueError("此测试脚本已经运行或正在收集结果")
-        source = self._bundle / "scripts" / script["file"]
+        source = script["source"]
         if not source.is_file():
-            raise ValueError("随软件附带的测试脚本不存在")
+            raise ValueError("测试脚本文件已删除或移动，请重新导入或恢复内置脚本")
         report_id = datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:10]
-        remote_dir = posixpath.join(remote_path(settings["remote_output"]), "metrics", report_id)
         deployment = posixpath.join(remote_path(settings["remote_scripts"]), "navdesk_runs", report_id)
+        remote_dir = posixpath.join(deployment, "results")
+        exit_status_path = posixpath.join(deployment, ".navdesk_exit_status")
         local_root = Path(settings["local_results"]).expanduser().resolve()
         local_root.mkdir(parents=True, exist_ok=True)
         connection = dict(self._connection)
         record = self._reports.create({"id": report_id, "name": script["name"], "script_id": script_id,
             "time": datetime.now().astimezone().isoformat(), "host": connection["host"], "port": connection["port"], "username": connection["username"],
             "status": "queued", "remote_dir": remote_dir, "local_root": str(local_root), "local_dir": str(local_root / report_id),
-            "images": [], "error": "", "execution_status": None})
-        arguments = [*script["interpreter"], posixpath.join(deployment, source.name),
-                     "--duration", format(settings["script_duration"], ".15f").rstrip("0").rstrip(".") or "0",
-                     "--output-dir", remote_dir]
-        # Cruise scripts otherwise auto-detect a domain instead of using the prelude.
-        if environment and settings["domain_id"] and script_id in ("cruise_goal", "cruise_path"):
-            arguments.extend(["--domain-id", settings["domain_id"]])
-        command = shlex.join(arguments)
+            "images": [], "error": "", "execution_status": None, "exit_status_path": exit_status_path})
+        command = expand_command(script["command"], {
+            "script": shlex.quote(posixpath.join(deployment, source.name)), "output": shlex.quote(remote_dir),
+            "duration": format(settings["script_duration"], ".15f").rstrip("0").rstrip(".") or "0",
+            "domain": shlex.quote(settings["domain_id"]),
+            "domain_option": "--domain-id " + shlex.quote(settings["domain_id"]) if environment and settings["domain_id"] else ""})
+        if script["modified"] or not script["builtin"]:
+            command = "mkdir -p " + shlex.quote(remote_dir) + "\ncd " + shlex.quote(remote_dir) + "\n" + command
         def prepare(client, job):
             self._log("sftp", f"正在上传本次测试脚本：{source.name}")
             with self._sftp_slot(job["cancel"]), client.open_sftp() as sftp:
@@ -442,6 +628,7 @@ class DesktopApi:
                 upload(sftp, [source], deployment, job["cancel"], lambda done, total, path: None)
             self._reports.update(report_id, status="running")
         def finalize(client, job):
+            self._reports.update(report_id, exit_code=job["exit_code"])
             if not job.get("execution_status"):
                 self._reports.update(report_id, status=job["status"], error=job["error"] or "远端未确认退出，不自动下载可能仍在写入的结果")
                 return
@@ -449,7 +636,9 @@ class DesktopApi:
             self._collect_report(client, job, self._reports.get(report_id))
         try:
             return self._start_remote(command, script["name"], "script", settings, environment,
-                                      prepare=prepare, finalize=finalize, report_id=report_id, script_id=script_id)
+                                      prepare=prepare, finalize=finalize, report_id=report_id, script_id=script_id,
+                                      duration=0 if re.search(r"(?<!\$)\{duration\}", script["command"]) else settings["script_duration"],
+                                      remote_paths=[deployment, remote_dir], exit_status_path=exit_status_path)
         except Exception as error:
             self._reports.update(record["id"], status="failed", error=str(error))
             raise
@@ -460,16 +649,19 @@ class DesktopApi:
         destination = Path(record["local_root"])
         if retry:
             destination = destination / "retries" / uuid.uuid4().hex[:12]
+        else:
+            destination = destination / report_id
         try:
             destination.mkdir(parents=True, exist_ok=True)
             self._reports.update(report_id, status="collecting", error="")
             self._log("sftp", f"正在下载本次测试结果：{record['remote_dir']}")
-            with self._sftp_slot(job["cancel"]), client.open_sftp() as sftp:
+            with self._sftp_slot(job["cancel"]), open_transfer_sftp(client) as sftp:
                 sftp.get_channel().settimeout(20)
                 def progress(done, total, path):
                     with self._lock:
                         job.update(done=done, total=total, path=path)
-                local_dir = download(sftp, record["remote_dir"], destination, job["cancel"], progress)
+                local_dir = download(sftp, record["remote_dir"], destination, job["cancel"], progress,
+                                     sftp_factory=lambda: open_transfer_sftp(client))
             images = self._reports.scan_images(local_dir)
             report_status = "partial" if execution == "failed" else "completed"
             self._reports.update(report_id, status=report_status, local_dir=local_dir, images=images,
@@ -486,14 +678,64 @@ class DesktopApi:
                 job.update(status=status, error=str(error))
             self._log("error", f"本次结果下载未完成：{error}；可重新下载，不会重新执行脚本")
 
+    def _read_remote_exit_status(self, client, path):
+        with self._sftp_slot(threading.Event()), client.open_sftp() as sftp:
+            sftp.get_channel().settimeout(20)
+            try:
+                info = sftp.lstat(path)
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= 4:
+                return None
+            with sftp.open(path, "rb") as source:
+                value = source.read(5)
+            if not re.fullmatch(rb"(?:0|[1-9][0-9]{0,2})\n", value):
+                return None
+            code = int(value)
+            return code if code <= 255 else None
+
+    def _verify_cruise_export(self, client, job, report):
+        kind = {"cruise_goal": "goal", "cruise_path": "path"}.get(report.get("script_id"))
+        if kind is None:
+            raise ValueError("未确认远端脚本退出，不能下载可能仍在写入的结果")
+        folder = "goal_accuracy" if kind == "goal" else "path_deviation"
+        with self._sftp_slot(job["cancel"]), client.open_sftp() as sftp:
+            sftp.get_channel().settimeout(20)
+            files, _ = remote_manifest(sftp, report["remote_dir"], job["cancel"])
+            sizes = {path: size for path, _, size in files}
+            for path, _, size in files:
+                relative = posixpath.relpath(path, report["remote_dir"])
+                if not relative.startswith(folder + "/") or posixpath.basename(path) != "results.json" or not 0 < size <= 2 * 1024 * 1024:
+                    continue
+                with sftp.open(path, "rb") as source:
+                    data = source.read(size + 1)
+                try:
+                    result = json.loads(data)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(result, dict) or result.get("schema") != 1 or result.get("kind") != kind or result.get("image_error"):
+                    continue
+                count = result.get("valid_count")
+                images = result.get("images")
+                if type(count) is not int or count <= 0 or not isinstance(result.get("results"), list) or len(result["results"]) != count or not result.get("end_time"):
+                    continue
+                if not isinstance(images, list) or not images or len(images) > 10000:
+                    continue
+                if all(isinstance(name, str) and name == posixpath.basename(name) and name.endswith(".png") and
+                       sizes.get(posixpath.join(posixpath.dirname(path), name), 0) > 0 for name in images):
+                    return
+        raise ValueError("没有核验到完整的巡航图片导出记录，请保留远端目录并检查 results.json")
+
     @exposed
     def retry_report(self, report_id):
         with self._operation_lock:
             report = self._reports.get(report_id)
             if report.get("local_only"):
                 raise ValueError("资源报告已保存在本机，不需要从机器人下载")
+            self._require_no_delete()
             client = self._require_client()
-            if not report.get("execution_status"):
+            recover = recoverable_report(report)
+            if not report.get("execution_status") and not recover:
                 raise ValueError("未确认远端脚本退出，请先核实远端状态，不能自动下载")
             identity = (self._connection["host"], self._connection["port"], self._connection["username"])
             if identity != (report["host"], report["port"], report["username"]):
@@ -501,12 +743,34 @@ class DesktopApi:
             if any(job.get("report_id") == report_id for job in self._active_jobs()):
                 raise ValueError("该测试仍在运行或收集结果")
             job = self._new_job("重新下载：" + report["name"], "script")
-            job.update(report_id=report_id, status="collecting", execution_status=report["execution_status"])
+            job.update(report_id=report_id, status="collecting", execution_status=report.get("execution_status"), remote_paths=[report["remote_dir"]])
             def worker():
-                self._collect_report(client, job, report, retry=True)
-                with self._lock:
-                    job["elapsed"] = time.monotonic() - job["started"]
-            job["thread"] = threading.Thread(target=worker, daemon=True, name="results-" + job["id"])
+                try:
+                    if recover:
+                        code = self._read_remote_exit_status(client, report["exit_status_path"]) if report.get("exit_status_path") else None
+                        if code is None:
+                            self._verify_cruise_export(client, job, report)
+                            status = "failed"
+                            error = "远端退出状态未确认；已核验图片导出，按可能不完整结果下载"
+                            self._log("results", error)
+                        else:
+                            status = "completed" if code == 0 else "stopped" if code in (130, 143) else "failed"
+                            error = "" if status != "failed" else f"远端命令退出码 {code}"
+                        report.update(execution_status=status, execution_error=error, exit_code=code)
+                        self._reports.update(report_id, execution_status=status, execution_error=error, exit_code=code)
+                        with self._lock:
+                            job.update(execution_status=status, error=error, exit_code=code)
+                    self._collect_report(client, job, report, retry=True)
+                except Exception as error:
+                    status = "cancelled" if isinstance(error, Cancelled) else "failed"
+                    with self._lock:
+                        job.update(status=status, error=str(error))
+                    self._reports.update(report_id, status=status, error=str(error), needs_export_verification=recover)
+                    self._log("error", f"结果核验或下载失败：{error}")
+                finally:
+                    with self._lock:
+                        job["elapsed"] = time.monotonic() - job["started"]
+            job["thread"] = threading.Thread(target=self._logged_worker(worker, "scripts"), daemon=True, name="results-" + job["id"])
             job["thread"].start()
             return self._job_snapshot(job)
 
@@ -592,14 +856,15 @@ class DesktopApi:
             raise ValueError("快捷挂件尚未准备就绪")
         self._floating.show(values)
 
-    def _start_transfer(self, name, operation):
+    def _start_transfer(self, name, operation, action="transfer", source=""):
         client = self._require_client()
         if any(job["kind"] == "transfer" for job in self._active_jobs()):
             raise ValueError("已有文件正在传输，请等待或取消")
         job = self._new_job(name, "transfer")
+        job.update(operation=action, source=source, progress_unit="items" if action == "delete" else "bytes")
         def worker():
             try:
-                with self._sftp_slot(job["cancel"]), client.open_sftp() as sftp:
+                with self._sftp_slot(job["cancel"]), (client.open_sftp() if action == "delete" else open_transfer_sftp(client)) as sftp:
                     sftp.get_channel().settimeout(20)
                     with self._lock:
                         job["status"] = "stopping" if job["cancel"].is_set() else "running"
@@ -613,17 +878,78 @@ class DesktopApi:
             except Cancelled as error:
                 with self._lock:
                     job.update(status="cancelled", error=str(error))
-                self._log("sftp", "传输已取消；已完成的文件保留，临时文件已清理")
+                self._log("sftp", "删除已停止；已删除的内容无法恢复" if action == "delete" else "传输已取消；已完成的文件保留，临时文件已清理")
             except Exception as error:
                 with self._lock:
                     job.update(status="failed", error=str(error))
-                self._log("error", f"{name}失败：{error}")
+                self._log("error", f"{name}失败：{error}" + ("；部分内容可能已删除，请刷新目录确认" if action == "delete" and job["done"] else ""))
             finally:
                 with self._lock:
                     job["elapsed"] = time.monotonic() - job["started"]
-        job["thread"] = threading.Thread(target=worker, name="sftp-" + job["id"], daemon=True)
+        job["thread"] = threading.Thread(target=self._logged_worker(worker, "files"), name="sftp-" + job["id"], daemon=True)
         job["thread"].start()
         return self._job_snapshot(job)
+
+    def _require_no_delete(self):
+        if any(job.get("operation") == "delete" for job in self._active_jobs()):
+            raise ValueError("远端文件正在删除，请等待删除结束后再启动命令或测试")
+
+    def _check_delete_allowed(self, source, sftp=None):
+        def normalize(path):
+            result = posixpath.normpath("/" + remote_path(path).lstrip("/"))
+            if sftp is not None:
+                try:
+                    result = posixpath.normpath(sftp.normalize(result))
+                except OSError as error:
+                    if error.errno != 2:
+                        raise
+            return result
+        protected = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/media", "/mnt", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var"}
+        if source in protected or any(posixpath.commonpath((source, normalize(self._settings.value[key]))) == source for key in ("remote_output", "remote_scripts")):
+            raise ValueError("不能删除系统目录、脚本或导航数据根目录；请选择其中的文件或测试子目录")
+        for job in self._active_jobs():
+            paths = list(job.get("remote_paths", []))
+            if job["kind"] == "recorder":
+                paths.append(job["remote_output"])
+            for path in paths:
+                target = normalize(path)
+                if posixpath.commonpath((source, target)) in (source, target):
+                    raise ValueError("请先结束相关任务并完成结果收集，再删除正在使用的文件或目录")
+
+    @exposed
+    def prepare_remote_delete(self, source):
+        source = posixpath.normpath("/" + remote_path(source).lstrip("/"))
+        with self._operation_lock:
+            client = self._require_client()
+            self._check_delete_allowed(source)
+            if any(job["kind"] == "transfer" for job in self._active_jobs()):
+                raise ValueError("已有文件正在传输或删除，请等待或取消")
+            with client.open_sftp() as sftp:
+                sftp.get_channel().settimeout(20)
+                self._check_delete_allowed(source, sftp)
+                if source == sftp.normalize("."):
+                    raise ValueError("不能删除远端用户主目录")
+                plan = remote_delete_plan(sftp, source, threading.Event())
+            token = uuid.uuid4().hex
+            self._pending_delete = {"token": token, "client": client, "expires": time.monotonic() + 120, "plan": plan}
+            return {"token": token, **{key: plan[key] for key in ("path", "files", "directories", "links")}}
+
+    @exposed
+    def delete_remote(self, token):
+        with self._operation_lock:
+            pending = self._pending_delete
+            if not isinstance(token, str) or not pending or token != pending["token"]:
+                raise ValueError("请先选择远端文件并确认删除")
+            self._pending_delete = None
+            client = self._require_client()
+            if client is not pending["client"] or time.monotonic() > pending["expires"]:
+                raise ValueError("连接或删除确认已失效，请刷新后重新确认")
+            plan = pending["plan"]
+            self._check_delete_allowed(plan["path"])
+            def remove(sftp, cancel, progress):
+                self._check_delete_allowed(plan["path"], sftp)
+                return delete_remote_plan(sftp, plan, cancel, progress)
+            return self._start_transfer("删除", remove, "delete", plan["path"])
 
     @exposed
     def download_path(self, source, destination):
@@ -631,11 +957,15 @@ class DesktopApi:
         if not Path(destination).is_dir():
             raise ValueError("请选择本地下载目录")
         with self._operation_lock:
-            output = remote_path(self._settings.value["remote_output"])
-            overlaps_output = source == output or source.startswith(output + "/") or output.startswith(source.rstrip("/") + "/")
-            if overlaps_output and any(job["kind"] == "recorder" for job in self._active_jobs()):
-                raise ValueError("请先停止导航录制并等待远端退出，再下载正在写入的数据目录")
-            return self._start_transfer("下载", lambda sftp, cancel, progress: download(sftp, source, destination, cancel, progress))
+            source_root = posixpath.normpath("/" + source.lstrip("/"))
+            for job in self._active_jobs():
+                if job["kind"] != "recorder":
+                    continue
+                output = posixpath.normpath("/" + job["remote_output"].lstrip("/"))
+                if posixpath.commonpath((source_root, output)) in (source_root, output):
+                    raise ValueError("请先停止导航录制并等待远端退出，再下载正在写入的数据目录")
+            return self._start_transfer("下载", lambda sftp, cancel, progress: download(sftp, source, destination, cancel, progress,
+                sftp_factory=lambda: open_transfer_sftp(self._require_client())))
 
     @exposed
     def upload_paths(self, sources, destination):
@@ -643,17 +973,8 @@ class DesktopApi:
         if not isinstance(sources, list) or not sources:
             raise ValueError("请选择上传文件或目录")
         with self._operation_lock:
-            return self._start_transfer("上传", lambda sftp, cancel, progress: upload(sftp, sources, destination, cancel, progress))
-
-    @exposed
-    def deploy_scripts(self, values):
-        settings = self._settings.save(values)
-        destination = remote_path(settings["remote_scripts"])
-        sources = [self._bundle / "scripts" / "navigation", self._bundle / "scripts" / "cruise"]
-        if not all(path.is_dir() for path in sources):
-            raise ValueError("未找到随软件附带的监控脚本")
-        with self._operation_lock:
-            return self._start_transfer("部署监控脚本", lambda sftp, cancel, progress: upload(sftp, sources, destination, cancel, progress))
+            return self._start_transfer("上传", lambda sftp, cancel, progress: upload(sftp, sources, destination, cancel, progress,
+                sftp_factory=lambda: open_transfer_sftp(self._require_client())))
 
     @exposed
     def choose_path(self, kind):
@@ -665,6 +986,8 @@ class DesktopApi:
             result = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False)
         elif kind == "files":
             result = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True)
+        elif kind == "script":
+            result = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False, file_types=("测试脚本 (*.py;*.sh;*.bash)",))
         else:
             raise ValueError("不支持的文件选择方式")
         return list(result or [])
@@ -682,9 +1005,9 @@ class DesktopApi:
     def _on_closing(self):
         if self._allow_close:
             return True
-        active = bool(self._active_jobs()) or self._screen.snapshot()["status"] in ("starting", "recording", "stopping")
+        active = bool(self._active_jobs()) or bool(self._terminal and self._terminal.active) or self._screen.snapshot()["status"] in ("starting", "recording", "stopping")
         if active and not self._closing:
-            if not self._window.create_confirmation_dialog("退出二代测试工具", "仍有任务在运行。停止远端任务和电脑录屏后退出？"):
+            if not self._window.create_confirmation_dialog(f"退出{APP_NAME}", "仍有任务或终端在运行。停止任务、关闭终端和电脑录屏后退出？"):
                 return False
         if self._closing:
             return False
@@ -705,9 +1028,11 @@ class DesktopApi:
                     self._closing = False
                     return
                 with self._connection_lock:
+                    self._close_terminal()
                     if self._client:
                         self._client.close()
                     self._client = None
+                    self._ssh_password = None
                 self._allow_close = True
                 self._window.destroy()
             except Exception as error:

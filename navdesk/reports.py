@@ -19,6 +19,15 @@ SCRIPTS = {
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 
 
+UNCONFIRMED_EXIT_ERROR = "远端未返回退出状态，不能确认数据已保存"
+
+
+def recoverable_report(record):
+    return bool(not record.get("execution_status") and record.get("status") == "failed" and
+                (record.get("exit_code") == -1 or record.get("error") == UNCONFIRMED_EXIT_ERROR or record.get("needs_export_verification")) and
+                (record.get("exit_status_path") or record.get("script_id") in ("cruise_goal", "cruise_path")))
+
+
 class ReportStore:
     def __init__(self, directory):
         self.path = Path(directory) / "reports.json"
@@ -79,6 +88,7 @@ class ReportStore:
 
     def _available_report(self, record):
         report = copy.deepcopy(record)
+        report["recoverable"] = recoverable_report(record)
         report.update(images=[], image_indexes=[], missing_images=0, unsafe_images=0)
         root = Path(record["local_dir"]).resolve()
         report["local_available"] = root.is_dir()

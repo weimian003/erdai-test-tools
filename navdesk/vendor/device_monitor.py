@@ -676,6 +676,19 @@ def font_style():
     return {}, False
 
 
+def sampling_clock_gap(previous, current):
+    if previous is None or current.get("window_seconds") in (None, ""):
+        return False
+    try:
+        elapsed = float(current["elapsed_seconds"]) - float(previous["elapsed_seconds"])
+        window = float(current["window_seconds"])
+    except (ValueError, TypeError, KeyError):
+        return False
+    # A stale reply after suspend has a short device window but a long local interval.
+    return (math.isfinite(elapsed) and math.isfinite(window) and window > 0
+            and elapsed >= 30 and elapsed - window >= max(10, elapsed / 2))
+
+
 def gap_timestamps(session):
     path = session / "diagnostics.jsonl"
     result = set()
@@ -688,6 +701,14 @@ def gap_timestamps(session):
                         result.add(evidence["timestamp"])
                 except (ValueError, KeyError):
                     continue
+    samples = session / "samples.csv"
+    if samples.exists():
+        previous = None
+        with samples.open(encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                if sampling_clock_gap(previous, row):
+                    result.add(row["timestamp"])
+                previous = row
     return result
 
 
@@ -710,7 +731,8 @@ def timeline_quality(session, data):
         "maximum_interval_seconds": max(intervals) if intervals else None,
         "delayed_intervals": sum(interval > expected * 2.5 for interval in intervals),
         "confirmed_collection_gaps": gaps,
-        "definition": "Polling delays alone never break curves; only reset/reconnect evidence does.",
+        "definition": "Reset/reconnect flags or a substantial local/device sampling-window mismatch "
+                      "mark gaps; ordinary polling delays never break curves.",
     }
 
 
@@ -793,14 +815,16 @@ def draw_report(session, metadata, data, process_summary, destination):
     cpu_selected = selected_processes(process_summary, "top_cpu")
     mem_selected = selected_processes(process_summary, "top_memory")
     series = process_series(session, points, cpu_selected + mem_selected)
-    spike_count, events = events_for_report(session)
+    spike_count, _ = events_for_report(session)
     total_gib = metadata.get("memory_total_kib", metrics["memory_total_kib"]["maximum"] or 0) / 1048576
 
     def stat(key, scale=1):
         metric = metrics[key]
         if not metric["samples"]:
             return label("无完整采样", "No complete sample")
-        return label("平均", "Average") + f" {metric['average'] / scale:.2f}  |  " + label("峰值", "Peak") + f" {metric['maximum'] / scale:.2f}"
+        return (label("平均", "Average") + f" {metric['average'] / scale:.2f}  |  "
+                + label("最低", "Minimum") + f" {metric['minimum'] / scale:.2f}  |  "
+                + label("最高", "Maximum") + f" {metric['maximum'] / scale:.2f}")
 
     def axis_timeline(axis):
         axis.set_xlim(0, end)
@@ -813,7 +837,7 @@ def draw_report(session, metadata, data, process_summary, destination):
             axis.axvspan(start, stop, color="#777777", alpha=0.16, linewidth=0)
 
     def line(axis, y, color, name, width=1.15):
-        # A slow but successful read remains valid. Only confirmed gaps break a line.
+        # Ordinary slow reads remain valid; reset/resume evidence breaks a line.
         if not points:
             return
         begins = [0]
@@ -828,7 +852,7 @@ def draw_report(session, metadata, data, process_summary, destination):
 
     with plt.rc_context(style):
         fig = plt.figure(figsize=(16, 22))
-        grid = fig.add_gridspec(5, 2, height_ratios=[1.45, 1.3, 1.4, 1.2, 2.4],
+        grid = fig.add_gridspec(6, 2, height_ratios=[0.95, 1.45, 1.3, 1.4, 1.2, 1.5],
                                 left=0.13, right=0.95, top=0.882, bottom=0.035, hspace=0.67, wspace=0.37)
         fig.text(0.085, 0.967, label("设备全程性能报告", "Complete Performance Report"), fontsize=21, weight="bold")
         hardware = textwrap.shorten(f"{metadata['hostname']} ({metadata['host']})  |  {metadata['cpu_model']}  |  {len(metadata['cores'])} cores  |  {total_gib:.2f} GiB RAM", width=130)
@@ -841,7 +865,32 @@ def draw_report(session, metadata, data, process_summary, destination):
                        f"{data['sample_count']} samples  |  median interval {interval_text}  |  {len(quality['confirmed_collection_gaps'])} confirmed gaps  |  {spike_count} threshold events")
         fig.text(0.085, 0.908, status, fontsize=10)
 
-        cpu_ax = fig.add_subplot(grid[0, :])
+        summary_ax = fig.add_subplot(grid[0, :])
+        summary_ax.axis("off")
+        summary_ax.set_title(label("全程统计", "Session Statistics"), loc="left")
+        summary_rows = []
+        for key, name in (("temperature_c", label("CPU 温度 (°C)", "CPU temperature (°C)")),
+                          ("cpu_busy_pct", label("CPU 占用率 (%)", "CPU utilization (%)")),
+                          ("memory_used_pct", label("内存占用率 (%)", "Memory utilization (%)")),
+                          ("cpu_frequency_mhz", label("CPU 平均核频率 (MHz)", "CPU mean core frequency (MHz)"))):
+            metric = metrics[key]
+            cells = [f"{metric[field]:.2f}" if metric["samples"] else label("无数据", "N/A")
+                     for field in ("average", "minimum", "maximum")]
+            summary_rows.append([name, *cells])
+        table = summary_ax.table(cellText=summary_rows,
+                                 colLabels=[label("指标", "Metric"), label("平均值", "Average"),
+                                            label("最低值", "Minimum"), label("最高值", "Maximum")],
+                                 colWidths=[0.4, 0.2, 0.2, 0.2], cellLoc="center", bbox=[0, 0, 1, 0.96])
+        table.auto_set_font_size(False)
+        table.set_fontsize(10)
+        for (row, column), cell in table.get_celld().items():
+            cell.set_edgecolor("#d9dde0")
+            cell.set_linewidth(0.5)
+            cell.set_facecolor("#f0f2f3" if row == 0 else "white")
+            if row == 0:
+                cell.get_text().set_weight("bold")
+
+        cpu_ax = fig.add_subplot(grid[1, :])
         for key, color, name in (("cpu_busy_pct", PALETTE[0], label("总占用", "Busy")),
                                  ("cpu_user_pct", PALETTE[2], label("用户态", "User")),
                                  ("cpu_system_pct", PALETTE[1], label("内核态", "System")),
@@ -859,7 +908,7 @@ def draw_report(session, metadata, data, process_summary, destination):
             cpu_ax.text(0.5, 0.45, label("无完整采样间隔", "No complete sampling interval"), transform=cpu_ax.transAxes, ha="center")
         axis_timeline(cpu_ax)
 
-        memory_ax = fig.add_subplot(grid[1, :])
+        memory_ax = fig.add_subplot(grid[2, :])
         line(memory_ax, values("memory_used_kib") / 1048576, PALETTE[1], label("已用 RAM", "Used RAM"), 1.5)
         line(memory_ax, values("swap_used_kib") / 1048576, PALETTE[2], label("已用 Swap", "Used swap"), 1)
         if data["bucket_size"] > 1:
@@ -870,14 +919,15 @@ def draw_report(session, metadata, data, process_summary, destination):
             memory_ax.legend(loc="upper left", ncol=3, frameon=False, fontsize=9)
             available = metrics["memory_available_kib"]
             memory_ax.text(0.99, 0.91, label("最低可用内存", "Minimum available RAM") + f" {available['minimum'] / 1048576:.2f} GiB",
-                           transform=memory_ax.transAxes, ha="right", fontsize=9)
+                           transform=memory_ax.transAxes, ha="right", fontsize=9,
+                           bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.9, "pad": 2})
         if total_gib:
             secondary = memory_ax.secondary_yaxis("right", functions=(lambda gib: gib / total_gib * 100, lambda percent: percent * total_gib / 100))
             secondary.set_ylabel(label("RAM 使用率 (%)", "RAM usage (%)"))
 
         for axis, items, field, scale, title, unit in (
-            (fig.add_subplot(grid[2, 0]), cpu_selected, "cpu_core_pct", 1, label("重点进程 CPU 全程走势", "Leading process CPU timeline"), label("单核 %", "One-core %")),
-            (fig.add_subplot(grid[2, 1]), mem_selected, "rss_kib", 1024, label("重点进程内存全程走势", "Leading process memory timeline"), "RSS MiB"),
+            (fig.add_subplot(grid[3, 0]), cpu_selected, "cpu_core_pct", 1, label("重点进程 CPU 全程走势", "Leading process CPU timeline"), label("单核 %", "One-core %")),
+            (fig.add_subplot(grid[3, 1]), mem_selected, "rss_kib", 1024, label("重点进程内存全程走势", "Leading process memory timeline"), "RSS MiB"),
         ):
             for index, item in enumerate(items):
                 series_values = np.array(series[(item["pid"], item["start_ticks"])][field]) / scale
@@ -890,8 +940,8 @@ def draw_report(session, metadata, data, process_summary, destination):
                 axis.text(0.5, 0.5, label("无可读取进程数据", "No readable process data"), transform=axis.transAxes, ha="center")
 
         for axis, category, field, scale, title, unit, color in (
-            (fig.add_subplot(grid[3, 0]), "top_cpu", "cpu_peak_core_pct", 1, label("进程 CPU 峰值排行", "Process CPU peak ranking"), label("单核 %，100% = 一个核心", "CPU %, 100% = one core"), PALETTE[0]),
-            (fig.add_subplot(grid[3, 1]), "top_memory", "rss_peak_kib", 1024, label("进程内存峰值排行", "Process memory peak ranking"), label("RSS MiB，含共享页", "RSS MiB, shared pages included"), PALETTE[1]),
+            (fig.add_subplot(grid[4, 0]), "top_cpu", "cpu_peak_core_pct", 1, label("进程 CPU 峰值排行", "Process CPU peak ranking"), label("单核 %，100% = 一个核心", "CPU %, 100% = one core"), PALETTE[0]),
+            (fig.add_subplot(grid[4, 1]), "top_memory", "rss_peak_kib", 1024, label("进程内存峰值排行", "Process memory peak ranking"), label("RSS MiB，含共享页", "RSS MiB, shared pages included"), PALETTE[1]),
         ):
             items = selected_processes(process_summary, category, 6)
             if items:
@@ -906,56 +956,28 @@ def draw_report(session, metadata, data, process_summary, destination):
             axis.grid(axis="x", alpha=0.18)
             axis.set_axisbelow(True)
 
-        note_ax = fig.add_subplot(grid[4, :])
-        note_ax.axis("off")
-        note_ax.set_title(label("事件与结果摘要", "Events and Findings"), loc="left")
-        notes = []
-        if cpu_selected:
-            item = cpu_selected[0]
-            notes.append(label(f"CPU 峰值进程：{item['name']}  PID {item['pid']}  单核 {item['cpu_peak_core_pct']:.1f}%  时间 {item['cpu_peak_at']}",
-                               f"CPU peak leader: {item['name']} PID {item['pid']}, {item['cpu_peak_core_pct']:.1f}% (one core), {item['cpu_peak_at']}"))
-        if mem_selected:
-            item = mem_selected[0]
-            notes.append(label(f"内存峰值进程：{item['name']}  PID {item['pid']}  RSS {item['rss_peak_kib'] / 1024:.1f} MiB  最大单次增长 {item['rss_growth_peak_kib'] / 1024:.1f} MiB",
-                               f"Memory peak leader: {item['name']} PID {item['pid']}, RSS {item['rss_peak_kib'] / 1024:.1f} MiB, maximum interval growth {item['rss_growth_peak_kib'] / 1024:.1f} MiB"))
-        if not quality["confirmed_collection_gaps"]:
-            notes.append(label("未发现断线/计数重置缺测。采样延迟不再切断曲线；CPU 为各有效间隔的平均占用。",
-                               "No confirmed reset/reconnect gaps. Delayed reads do not break curves; CPU is averaged over each valid interval."))
+        frequency_ax = fig.add_subplot(grid[5, :])
+        frequency_ax.set(title=label("CPU 频率 (MHz)", "CPU Frequency (MHz)") + "  |  " + stat("cpu_frequency_mhz"),
+                         ylabel="MHz")
+        line(frequency_ax, values("cpu_frequency_mhz"), "#222222", label("可读核心均值", "Readable-core mean"), 1.8)
+        policies = sorted(data["frequency_policies"], key=lambda policy: (-len(data["frequency_policies"][policy]["cores"]), policy))
+        for index, policy in enumerate(policies[:5]):
+            core_ids = data["frequency_policies"][policy]["cores"]
+            core_text = ",".join(str(core) for core in core_ids[:8]) + (",..." if len(core_ids) > 8 else "")
+            line(frequency_ax, values(f"frequency_{policy}_mhz"), PALETTE[index], f"{policy} / CPU {core_text}")
+        if data["bucket_size"] > 1 and policies:
+            line(frequency_ax, values("frequency_low_mhz"), "#888888", label("桶内最低核频率", "Bucket core minimum"), 0.6)
+            line(frequency_ax, values("frequency_high_mhz"), "#bd8127", label("桶内最高核频率", "Bucket core maximum"), 0.6)
+        if metrics["cpu_frequency_mhz"]["samples"]:
+            frequency_ax.legend(loc="upper left", ncol=2, frameon=False, fontsize=9)
         else:
-            notes.append(label("灰色区域为已确认缺测，未用插值补造数据。进程退出/尚未启动时，其曲线会自然中断。",
-                               "Gray regions are confirmed gaps, never interpolated. Process lines also stop when a PID is absent."))
-        notes.append(label("可定位高占用进程，不等同于已证明函数级根因或内存泄漏；进程 RSS 不能直接相加。",
-                           "Observed process attribution is not proof of a root cause or a memory leak; process RSS must not be summed."))
-        if data["bucket_size"] > 1:
-            notes.append(label(f"全程压缩显示：每桶最多 {data['bucket_size']} 个样本；整机平均/峰值曲线保留，全部原始样本在 data.zip。",
-                               f"Full-session display: up to {data['bucket_size']} samples per bucket; system mean/peak retained; raw samples in data.zip."))
-        y = 0.94
-        for note in notes:
-            note_ax.text(0, y, note, fontsize=9, transform=note_ax.transAxes, va="top")
-            y -= 0.064
-        for position, heading in ((0, label("时间", "Time")), (0.08, label("事件", "Event")), (0.15, label("主要进程 / PID", "Leading process / PID")),
-                                  (0.49, label("单核 CPU", "CPU/core")), (0.60, "RAM"), (0.70, label("触发条件", "Trigger"))):
-            note_ax.text(position, y - 0.02, heading, fontsize=9, weight="bold", transform=note_ax.transAxes, va="top")
-        y -= 0.078
-        reason_map = {"process_cpu_high": "进程CPU高", "system_cpu_high": "整机CPU高", "system_cpu_jump": "CPU跃升",
-                      "system_memory_high": "内存高", "system_memory_jump": "内存跃升", "process_memory_growth": "RSS增长",
-                      "iowait_high": "I/O等待", "oom_kill_counter_increased": "OOM"}
-        for event in events:
-            evidence = event["trigger"]
-            leader = evidence["top_cpu"][0] if evidence["top_cpu"] else None
-            lead = f"{leader['name'][:22]} / {leader['pid']}" if leader else "--"
-            cpu = f"{leader['cpu_core_pct']:.1f}%" if leader else "--"
-            reasons = ",".join(reason_map.get(value, value) if chinese else value for value in event["reasons"])
-            for position, value in ((0, datetime.fromisoformat(evidence['timestamp']).strftime('%H:%M:%S')), (0.08, f"#{event['id']}"),
-                                    (0.15, lead), (0.49, cpu), (0.60, f"{evidence['system']['memory_used_pct']:.1f}%"), (0.70, reasons[:45])):
-                note_ax.text(position, y, value, fontsize=8.5, transform=note_ax.transAxes, va="top")
-            y -= 0.044
-        if not events:
-            note_ax.text(0, y, label("未达到配置阈值；仍可查看完整曲线与进程排行。", "No configured threshold events; inspect the complete timeline and process ranking."), fontsize=9, transform=note_ax.transAxes)
-        elif spike_count > len(events):
-            note_ax.text(0, y, label(f"图中列出前 {len(events)} 次事件；全部 {spike_count} 次的原始证据保存在 data.zip。", f"First {len(events)} of {spike_count} events shown; all evidence retained in data.zip."), fontsize=8, transform=note_ax.transAxes)
-        fig.text(0.085, 0.014, label("完整时间轴覆盖本次全部有效样本。默认结果仅 report.png + data.zip；原始 CSV、详细证据、日志与统计均在数据包中。",
-                                  "Complete-session timeline. Outputs: report.png + data.zip; raw CSV, detailed evidence, logs and statistics are bundled."), fontsize=9, color="#555555")
+            frequency_ax.text(0.5, 0.5, label("无 CPU 频率数据（设备未提供或旧记录未采集）", "No CPU frequency data (unsupported device or legacy recording)"),
+                              transform=frequency_ax.transAxes, ha="center")
+        frequency_peak = max((metric["maximum"] or 0 for key, metric in metrics.items() if key.endswith("_mhz")), default=0)
+        frequency_ax.set_ylim(0, max(1, frequency_peak) * (1.6 if len(frequency_ax.lines) > 6 else 1.3))
+        axis_timeline(frequency_ax)
+        fig.text(0.085, 0.014, label("频率优先读取硬件接口，回退值可能为驱动请求频率。摘要与事件见 summary.md；全部原始数据见 data.zip。",
+                                  "Frequency: hardware interface preferred; fallback may be driver-requested. Findings: summary.md. Raw data: data.zip."), fontsize=9, color="#555555")
         temporary = destination.with_suffix(".tmp")
         try:
             fig.savefig(temporary, format="png", dpi=180)
@@ -1074,13 +1096,85 @@ def session_source(session):
 DEFAULT_HOST = "192.168.121.1"
 DEFAULT_USER = "langyi"
 MARKER = "===MONITOR:"
+TEMPERATURE_COMMAND = r"""printf '===MONITOR:temperature===\n'
+monitor_temperature_emit() {
+    monitor_temperature_value=
+    { IFS= read -r monitor_temperature_value < "$2"; } 2>/dev/null || return 0
+    printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$monitor_temperature_value"
+}
+for monitor_temperature_device in /sys/class/hwmon/hwmon*; do
+    monitor_temperature_driver=
+    { IFS= read -r monitor_temperature_driver < "$monitor_temperature_device/name"; } 2>/dev/null || continue
+    case "$monitor_temperature_driver" in
+        coretemp|cpu*thermal|bigcore*thermal|littlecore*thermal|soc-thermal|soc_thermal) ;;
+        *) continue ;;
+    esac
+    for monitor_temperature_path in "$monitor_temperature_device"/temp[0-9]*_input; do
+        monitor_temperature_label=
+        { IFS= read -r monitor_temperature_label < "${monitor_temperature_path%_input}_label"; } 2>/dev/null || true
+        monitor_temperature_fault=
+        if { IFS= read -r monitor_temperature_fault < "${monitor_temperature_path%_input}_fault"; } 2>/dev/null && [ "$monitor_temperature_fault" != 0 ]; then
+            continue
+        fi
+        monitor_temperature_emit hwmon "$monitor_temperature_path" "$monitor_temperature_driver" "$monitor_temperature_label"
+    done
+done
+for monitor_temperature_device in /sys/class/thermal/thermal_zone*; do
+    monitor_temperature_driver=
+    { IFS= read -r monitor_temperature_driver < "$monitor_temperature_device/type"; } 2>/dev/null || continue
+    monitor_temperature_emit thermal "$monitor_temperature_device/temp" "$monitor_temperature_driver" ""
+done
+true
+"""
+TEMPERATURE_DEFINITION = (
+    "CPU package sensor preferred: coretemp Package id, then x86_pkg_temp; "
+    "otherwise hottest readable CPU sensor, including RK3588 bigcore/littlecore thermal zones; "
+    "soc-thermal is a fallback only when CPU sensors are unavailable. "
+    "GPU, NPU and center sensors are excluded. Values are Celsius; missing readings are not zero."
+)
+FREQUENCY_COMMAND = r"""printf '===MONITOR:frequency===\n'
+monitor_frequency_emit() {
+    monitor_frequency_cores=
+    { IFS= read -r monitor_frequency_cores < "$2/affected_cpus"; } 2>/dev/null || true
+    if [ -z "$monitor_frequency_cores" ]; then
+        { IFS= read -r monitor_frequency_cores < "$2/related_cpus"; } 2>/dev/null || true
+    fi
+    [ -n "$monitor_frequency_cores" ] || monitor_frequency_cores="$3"
+    for monitor_frequency_file in cpuinfo_cur_freq scaling_cur_freq; do
+        monitor_frequency_value=
+        { IFS= read -r monitor_frequency_value < "$2/$monitor_frequency_file"; } 2>/dev/null || continue
+        printf '%s\t%s\t%s\t%s\n' "$1" "$monitor_frequency_cores" "$2/$monitor_frequency_file" "$monitor_frequency_value"
+    done
+}
+monitor_frequency_policies=0
+for monitor_frequency_device in /sys/devices/system/cpu/cpufreq/policy[0-9]*; do
+    [ -d "$monitor_frequency_device" ] || continue
+    monitor_frequency_policies=1
+    monitor_frequency_emit "${monitor_frequency_device##*/}" "$monitor_frequency_device" ""
+done
+if [ "$monitor_frequency_policies" = 0 ]; then
+    for monitor_frequency_device in /sys/devices/system/cpu/cpu[0-9]*; do
+        [ -d "$monitor_frequency_device/cpufreq" ] || continue
+        monitor_frequency_cpu="${monitor_frequency_device##*/}"
+        monitor_frequency_emit "$monitor_frequency_cpu" "$monitor_frequency_device/cpufreq" "${monitor_frequency_cpu#cpu}"
+    done
+fi
+true
+"""
+FREQUENCY_DEFINITION = (
+    "Read CPUFreq policies once per snapshot; prefer positive cpuinfo_cur_freq, otherwise scaling_cur_freq. "
+    "When needed, sudo reads only fixed CPUFreq cpuinfo_cur_freq files using a password sent through SSH stdin. "
+    "sysfs kHz is converted to MHz. scaling_cur_freq can be a driver-requested frequency, not a hardware measurement. "
+    "The overall value is the mean across readable online cores, counting each core once; "
+    "session averages are arithmetic means of observed snapshots, not time averages. Missing readings are excluded."
+)
 SNAPSHOT_COMMAND = """printf '===MONITOR:uptime===\\n'
 cat /proc/uptime || exit 1
 printf '===MONITOR:stat===\\n'
 cat /proc/stat || exit 1
 printf '===MONITOR:meminfo===\\n'
 cat /proc/meminfo || exit 1
-"""
+""" + TEMPERATURE_COMMAND + FREQUENCY_COMMAND
 PROBE_COMMAND = """test "$(uname -s)" = Linux || exit 1
 printf '===MONITOR:hostname===\\n'
 hostname
@@ -1176,15 +1270,93 @@ def parse_memory(text: str) -> dict:
     }
 
 
+def parse_temperature(text):
+    candidates = []
+    for line in text.splitlines():
+        try:
+            kind, path, driver, sensor_label, raw = line.split("\t")
+            celsius = int(raw) / 1000.0
+        except (ValueError, OverflowError):
+            continue
+        if not -50 <= celsius <= 150:
+            continue
+        chip = driver.strip().lower().replace("_", "-")
+        sensor = sensor_label.strip().lower()
+        if kind == "hwmon" and chip == "coretemp":
+            priority = 0 if sensor.startswith("package id ") else 2
+        elif kind == "thermal" and chip == "x86-pkg-temp":
+            priority = 1
+        elif (kind in ("hwmon", "thermal")
+              and not any(component in chip for component in ("gpu", "npu", "center"))
+              and ("cpu" in chip or chip in ("bigcore0-thermal", "bigcore1-thermal", "littlecore-thermal"))):
+            priority = 3
+        elif kind in ("hwmon", "thermal") and chip == "soc-thermal":
+            priority = 4
+        else:
+            continue
+        source = clean_name(f"{path} ({driver}/{sensor_label})")
+        candidates.append({"celsius": celsius, "source": source, "priority": priority})
+    if not candidates:
+        return {"celsius": None, "source": "", "sources": []}
+    priority = min(item["priority"] for item in candidates)
+    selected = [item for item in candidates if item["priority"] == priority]
+    hottest = max(selected, key=lambda item: item["celsius"])
+    return {"celsius": hottest["celsius"], "source": hottest["source"],
+            "sources": [item["source"] for item in selected]}
+
+
+def parse_frequency(text, cpu_names=None):
+    online = None if cpu_names is None else {int(name[3:]) for name in cpu_names if name.startswith("cpu") and name[3:].isdigit()}
+    policies = {}
+    for line in text.splitlines():
+        try:
+            policy, raw_cores, path, raw = line.split("\t")
+            prefix = "policy" if policy.startswith("policy") else "cpu"
+            if not policy.startswith(prefix) or not policy[len(prefix):].isdigit():
+                continue
+            source = path.rsplit("/", 1)[-1]
+            if source not in ("cpuinfo_cur_freq", "scaling_cur_freq"):
+                continue
+            mhz = int(raw) / 1000.0
+            if not 0 < mhz <= 100000:
+                continue
+            cores = set()
+            for token in raw_cores.replace(",", " ").split():
+                ends = token.split("-")
+                first, last = int(ends[0]), int(ends[-1])
+                if len(ends) > 2 or not 0 <= first <= last < 65536:
+                    raise ValueError("Invalid CPU list")
+                cores.update(range(first, last + 1))
+            if online is not None:
+                cores.intersection_update(online)
+            if not cores:
+                continue
+        except (ValueError, OverflowError):
+            continue
+        candidate = {"policy": policy, "cores": sorted(cores), "mhz": mhz, "source": source, "path": path}
+        existing = policies.get(policy)
+        if existing is None or (source == "cpuinfo_cur_freq" and existing["source"] != source):
+            policies[policy] = candidate
+    readings = sorted(policies.values(), key=lambda item: (int(item["policy"].removeprefix("policy").removeprefix("cpu")), item["policy"]))
+    core_values = {}
+    for reading in readings:
+        for core in reading["cores"]:
+            core_values.setdefault(core, reading["mhz"])
+    return {"mhz": statistics.mean(core_values.values()) if core_values else None, "readings": readings}
+
+
 def parse_snapshot(output: str) -> dict:
     data = sections(output)
     uptime = float(data["uptime"].split()[0])
     if not math.isfinite(uptime) or uptime < 0:
         raise ValueError("Invalid device uptime")
+    cpu = parse_cpu(data["stat"])
     return {
         "uptime": uptime,
-        "cpu": parse_cpu(data["stat"]),
+        "cpu": cpu,
         "memory": parse_memory(data["meminfo"]),
+        "temperature": parse_temperature(data.get("temperature", "")),
+        "frequency": parse_frequency(data.get("frequency", ""), cpu),
         "diagnostics": parse_diagnostics(data),
     }
 
@@ -1315,17 +1487,23 @@ def ssh_client(args, password: str):
         raise
 
 
-def remote_command(client, command: str, timeout: float) -> str:
+def remote_command(client, command: str, timeout: float, input_data: str | None = None) -> str:
     stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
-    stdin.close()
     channel = stdout.channel
     try:
+        try:
+            if input_data is not None:
+                stdin.write(input_data)
+                stdin.flush()
+        finally:
+            stdin.close()
         output_chunks, error_chunks = [], []
         deadline = time.monotonic() + timeout
+        wall_deadline = time.time() + timeout
         output_size = error_size = 0
         # Drain both streams and enforce a wall-clock deadline even for chatty commands.
         while True:
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline or time.time() >= wall_deadline:
                 raise TimeoutError(f"Remote read exceeded {timeout:g} seconds")
             if channel.recv_ready():
                 chunk = channel.recv(65536)
@@ -1344,10 +1522,74 @@ def remote_command(client, command: str, timeout: float) -> str:
         output = b"".join(output_chunks).decode("utf-8", errors="replace")
         error = b"".join(error_chunks).decode("utf-8", errors="replace")
         if channel.recv_exit_status() != 0:
+            secret = input_data.rstrip("\r\n") if input_data else ""
+            if secret:
+                error = error.replace(secret, "[redacted]")
             raise RuntimeError("Remote command failed: " + error.strip()[:300])
         return output
     finally:
         channel.close()
+
+
+class HardwareFrequencyReader:
+    def __init__(self, password, enabled=True):
+        self.password = password
+        self.enabled = enabled
+        self.client = None
+        self.failed = False
+        self.reported = False
+
+    @staticmethod
+    def hardware_path(policy):
+        if policy.startswith("policy") and policy[6:].isdigit():
+            return f"/sys/devices/system/cpu/cpufreq/{policy}/cpuinfo_cur_freq"
+        if policy.startswith("cpu") and policy[3:].isdigit():
+            return f"/sys/devices/system/cpu/{policy}/cpufreq/cpuinfo_cur_freq"
+        return None
+
+    def update(self, client, snapshot, timeout, log):
+        if not self.enabled:
+            return
+        if self.client is not client:
+            self.client = client
+            self.failed = self.reported = False
+        if self.failed:
+            return
+        readings = snapshot.get("frequency", {}).get("readings", [])
+        candidates = [(item, self.hardware_path(item["policy"])) for item in readings
+                      if item["source"] == "scaling_cur_freq"]
+        candidates = [(item, path) for item, path in candidates if path]
+        if not candidates:
+            return
+        if not isinstance(self.password, str) or any(value in self.password for value in ("\r", "\n", "\0")):
+            self.failed = True
+            log("WARNING: sudo frequency password unavailable/invalid; using ordinary readable frequency interfaces.")
+            return
+        # Only cat gets elevated, and every argument is a validated, fixed sysfs path.
+        command = "sudo -S -p '' -- /bin/cat -- " + " ".join(path for item, path in candidates)
+        try:
+            output = remote_command(client, command, min(timeout, 5), input_data=self.password + "\n")
+            values = output.splitlines()
+            if len(values) != len(candidates):
+                raise ValueError("Incomplete hardware frequency batch")
+            hardware = []
+            for (item, path), value in zip(candidates, values):
+                khz = int(value)
+                if 0 < khz <= 100000000:
+                    hardware.append(f"{item['policy']}\t{' '.join(map(str, item['cores']))}\t{path}\t{khz}")
+            existing = [f"{item['policy']}\t{' '.join(map(str, item['cores']))}\t{item['path']}\t{round(item['mhz'] * 1000)}"
+                        for item in readings]
+            snapshot["frequency"] = parse_frequency("\n".join(existing + hardware), snapshot["cpu"])
+            if not self.reported:
+                log(f"CPU frequency: sudo hardware interface readable for {len(hardware)}/{len(candidates)} groups; invalid readings retain the ordinary fallback.")
+                self.reported = True
+        except (RuntimeError, TimeoutError, ValueError):
+            self.failed = True
+            log("WARNING: sudo hardware-frequency read failed or was denied; using ordinary readable interfaces. Retry after SSH reconnect.")
+
+    def close(self):
+        self.password = None
+        self.client = None
 
 
 def probe(client, args, snapshot: dict) -> dict:
@@ -1382,6 +1624,10 @@ def probe(client, args, snapshot: dict) -> dict:
         "memory_available_estimated": snapshot["memory"]["available_estimated"],
         "cpu_definition": "100 * (total - idle - iowait) / total; guest not counted twice",
         "memory_definition": "MemTotal - MemAvailable (reclaimable cache excluded)",
+        "temperature_definition": TEMPERATURE_DEFINITION,
+        "temperature_sources": snapshot.get("temperature", {}).get("sources", []),
+        "frequency_definition": FREQUENCY_DEFINITION,
+        "frequency_policies": snapshot.get("frequency", {}).get("readings", []),
         "clock_ticks": probe_integer("clock_ticks"), "page_size": probe_integer("page_size"),
         "process_monitoring": not args.system_only,
         "process_cpu_definition": "100% = one core; CLK_TCK/uptime delta, or machine-share * cores when CLK_TCK unavailable",
@@ -1396,6 +1642,8 @@ BASE_FIELDS = [
     "cpu_busy_pct", "cpu_user_pct", "cpu_system_pct", "cpu_iowait_pct", "cpu_steal_pct",
     "memory_total_kib", "memory_used_kib", "memory_available_kib", "memory_used_pct",
     "swap_total_kib", "swap_used_kib", "memory_available_estimated",
+    "temperature_c", "temperature_source",
+    "cpu_frequency_mhz", "frequency_readings",
     "collection_segment",
 ]
 
@@ -1417,6 +1665,12 @@ def sample_row(previous: dict, current: dict, elapsed: float, cores: list[str]) 
         row[f"cpu_{key}_pct"] = round(value, 4)
     for key, value in current["memory"].items():
         row[key if key.startswith("swap_") else f"memory_{key}"] = value
+    temperature = current.get("temperature", {})
+    row["temperature_c"] = temperature.get("celsius") if temperature.get("celsius") is not None else ""
+    row["temperature_source"] = temperature.get("source", "")
+    frequency = current.get("frequency", {})
+    row["cpu_frequency_mhz"] = frequency.get("mhz") if frequency.get("mhz") is not None else ""
+    row["frequency_readings"] = json.dumps(frequency.get("readings", []), separators=(",", ":"), allow_nan=False)
     for core in cores:
         utilization = None
         if core in previous["cpu"] and core in current["cpu"]:
@@ -1462,15 +1716,48 @@ class Metric:
         }
 
 
+def recorded_frequencies(row):
+    try:
+        readings = json.loads(row.get("frequency_readings") or "[]")
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(readings, list):
+        return []
+    lines = []
+    for item in readings:
+        try:
+            if not isinstance(item, dict) or not isinstance(item["cores"], list):
+                continue
+            mhz = float(item["mhz"])
+            if not math.isfinite(mhz) or not 0 < mhz <= 100000:
+                continue
+            cores = " ".join(str(int(core)) for core in item["cores"])
+            source = item["source"]
+            if source not in ("cpuinfo_cur_freq", "scaling_cur_freq"):
+                continue
+            lines.append(f"{item['policy']}\t{cores}\t{source}\t{round(mhz * 1000)}")
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+    return parse_frequency("\n".join(lines))["readings"]
+
+
 def report_data(csv_path: Path, cores: list[str], max_points: int = 3000) -> dict:
+    count = 0
+    policies = {}
     with csv_path.open(encoding="utf-8", newline="") as handle:
-        count = sum(1 for _ in csv.DictReader(handle))
+        for row in csv.DictReader(handle):
+            count += 1
+            for reading in recorded_frequencies(row):
+                info = policies.setdefault(reading["policy"], {"cores": set(), "sources": set()})
+                info["cores"].update(reading["cores"])
+                info["sources"].add(reading["source"])
     bucket_size = max(1, math.ceil(count / max_points))
     names = ["cpu_busy_pct", "cpu_user_pct", "cpu_system_pct", "cpu_iowait_pct", "cpu_steal_pct",
              "memory_used_pct", "memory_used_kib", "memory_available_kib", "memory_total_kib",
-             "swap_used_kib", "swap_total_kib"] + [f"{core}_busy_pct" for core in cores]
+             "swap_used_kib", "swap_total_kib", "temperature_c", "cpu_frequency_mhz"] + [f"{core}_busy_pct" for core in cores]
+    names += [f"frequency_{policy}_mhz" for policy in policies]
     metrics = {name: Metric() for name in names}
-    cpu_names = {name for name in names if name.startswith("cpu")}
+    cpu_names = {name for name in names if name.startswith("cpu") and name.endswith("_pct")}
     points = []
     bucket_count = 0
     bucket_sums = {name: 0.0 for name in names}
@@ -1478,13 +1765,17 @@ def report_data(csv_path: Path, cores: list[str], max_points: int = 3000) -> dic
     bucket_elapsed = 0.0
     bucket_cpu_peak = 0.0
     bucket_memory_peak = 0.0
+    bucket_frequency_low = math.inf
+    bucket_frequency_high = -math.inf
     first_at = last_at = None
     gap_flags = gap_timestamps(csv_path.parent)
     current_segment = 0
+    source_segment = None
     bucket_start = bucket_end = None
 
     def finish_bucket():
         nonlocal bucket_count, bucket_elapsed, bucket_cpu_peak, bucket_memory_peak
+        nonlocal bucket_frequency_low, bucket_frequency_high
         point = {"elapsed_seconds": bucket_elapsed / bucket_count}
         point.update(elapsed_start=bucket_start, elapsed_end=bucket_end, collection_segment=current_segment)
         for name in names:
@@ -1493,16 +1784,21 @@ def report_data(csv_path: Path, cores: list[str], max_points: int = 3000) -> dic
             bucket_weights[name] = 0.0
         point["cpu_peak_pct"] = bucket_cpu_peak
         point["memory_peak_pct"] = bucket_memory_peak
+        point["frequency_low_mhz"] = bucket_frequency_low if math.isfinite(bucket_frequency_low) else math.nan
+        point["frequency_high_mhz"] = bucket_frequency_high if math.isfinite(bucket_frequency_high) else math.nan
         points.append(point)
         bucket_count = 0
         bucket_elapsed = 0.0
         bucket_cpu_peak = bucket_memory_peak = 0.0
+        bucket_frequency_low, bucket_frequency_high = math.inf, -math.inf
 
     with csv_path.open(encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle):
-            segment = int(row.get("collection_segment") or current_segment)
-            if row["timestamp"] in gap_flags and segment == current_segment:
+            row_segment = int(row.get("collection_segment") or 0)
+            segment = current_segment if source_segment is not None else row_segment
+            if source_segment is not None and (row_segment != source_segment or row["timestamp"] in gap_flags):
                 segment += 1
+            source_segment = row_segment
             if segment != current_segment:
                 if bucket_count:
                     finish_bucket()
@@ -1513,9 +1809,19 @@ def report_data(csv_path: Path, cores: list[str], max_points: int = 3000) -> dic
             first_at = first_at or row["timestamp"]
             last_at = row["timestamp"]
             window = interval_weight(row)
+            for reading in recorded_frequencies(row):
+                row[f"frequency_{reading['policy']}_mhz"] = reading["mhz"]
+                bucket_frequency_low = min(bucket_frequency_low, reading["mhz"])
+                bucket_frequency_high = max(bucket_frequency_high, reading["mhz"])
             for name in names:
                 if row.get(name, "") != "":
                     value = float(row[name])
+                    if not math.isfinite(value):
+                        continue
+                    if name == "temperature_c" and not -50 <= value <= 150:
+                        continue
+                    if name.endswith("_mhz") and not 0 < value <= 100000:
+                        continue
                     weight = window if name in cpu_names else 1.0
                     metrics[name].add(value, row["timestamp"], weight)
                     bucket_sums[name] += value * weight
@@ -1532,9 +1838,13 @@ def report_data(csv_path: Path, cores: list[str], max_points: int = 3000) -> dic
         "sample_count": count, "first_sample_at": first_at, "last_sample_at": last_at,
         "bucket_size": bucket_size, "points": points,
         "metrics": {key: value.summary() for key, value in metrics.items()},
+        "frequency_policies": {policy: {"cores": sorted(info["cores"]), "sources": sorted(info["sources"])}
+                               for policy, info in policies.items()},
         "average_definitions": {
             "cpu": "Duration-weighted valid sampling windows; confirmed gaps excluded; legacy CSV without window_seconds uses equal weights",
             "memory": "Arithmetic mean of observed memory snapshots, not a measured interval average",
+            "temperature": "Arithmetic mean of valid observed CPU temperature readings; missing readings excluded",
+            "frequency": FREQUENCY_DEFINITION,
         },
     }
 
@@ -1543,6 +1853,74 @@ def write_json(path: Path, value: dict):
     with path.open("w", encoding="utf-8") as handle:
         json.dump(value, handle, indent=2, ensure_ascii=True, allow_nan=False)
         handle.write("\n")
+
+
+def write_session_summary(source, metadata, data, process_summary, quality, reason, destination):
+    def cell(value):
+        return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+    def metric_cells(metric):
+        return [f"{metric[field]:.2f}" if metric["samples"] else "无数据" for field in ("average", "minimum", "maximum")]
+
+    lines = ["# 事件与结果摘要", "",
+             f"- 设备：{cell(metadata['hostname'])} ({cell(metadata['host'])})",
+             f"- CPU：{cell(metadata['cpu_model'])}；逻辑核心数：{len(metadata['cores'])}",
+             f"- 采样时间：{data['first_sample_at'] or metadata['started_at']} 至 {data['last_sample_at'] or '无完整采样'}",
+             f"- 有效样本：{data['sample_count']}；结束原因：{cell(reason)}", "",
+             "## 全程统计", "", "| 指标 | 平均值 | 最低值 | 最高值 | 有效样本 |", "| --- | --- | --- | --- | --- |"]
+    for key, name in (("temperature_c", "CPU 温度 (°C)"), ("cpu_busy_pct", "CPU 占用率 (%)"),
+                      ("memory_used_pct", "内存占用率 (%)"), ("cpu_frequency_mhz", "CPU 平均核频率 (MHz)")):
+        metric = data["metrics"][key]
+        lines.append("| " + " | ".join([name, *metric_cells(metric), str(metric["samples"])]) + " |")
+    lines.extend(["", "CPU 占用均值按有效采样时长加权；温度、内存和频率均值按有效快照计算，不是精确时间平均。缺测不按零计算。",
+                  "CPU 平均核频率是每次采样中可读取在线核心的均值，同一核心只计一次；不同核心组的实际频率见下表。", "",
+                  "## CPU 核心组频率", "", "| 核心组 | CPU 核心 | 平均 (MHz) | 最低 (MHz) | 最高 (MHz) | 有效样本 | 读取接口 |",
+                  "| --- | --- | --- | --- | --- | --- | --- |"])
+    for policy, info in sorted(data["frequency_policies"].items()):
+        metric = data["metrics"][f"frequency_{policy}_mhz"]
+        lines.append("| " + " | ".join([policy, ", ".join(map(str, info["cores"])), *metric_cells(metric),
+                                         str(metric["samples"]), ", ".join(info["sources"])]) + " |")
+    if not data["frequency_policies"]:
+        lines.extend(["", "无可读取频率：设备未提供接口、权限不足，或历史记录没有采集。不能补回过去的频率。"])
+    lines.extend(["", "优先读取 `cpuinfo_cur_freq`，不可用时回退到 `scaling_cur_freq`，将 kHz 转为 MHz。",
+                  "`scaling_cur_freq` 可能仅代表驱动请求频率，并非硬件实测值；实际接口逐次记录在 `samples.csv` 的 `frequency_readings` 中。",
+                  "频率降低本身不能证明温控降频，需要结合温度、负载及设备的限频信息。大图最多显示五个核心组，所有核心组统计均在本摘要和数据包中。", "",
+                  "## 缺测与采样质量", ""])
+    gaps = quality["confirmed_collection_gaps"]
+    if gaps:
+        lines.extend([f"共 {len(gaps)} 段已确认缺测，大图灰色区域不插值补造。", "",
+                      "| 距监控开始 (秒) | 恢复 (秒) | 缺测时长 (秒) |", "| --- | --- | --- |"])
+        for start, stop in gaps:
+            lines.append(f"| {start:.2f} | {stop:.2f} | {stop - start:.2f} |")
+    else:
+        lines.append("未发现断线、计数重置或采样时钟不一致造成的缺测；普通读取延迟不会切断曲线。")
+    lines.extend(["", f"大图每个显示桶最多 {data['bucket_size']} 个样本，统计使用全部有效原始数据；CPU、内存及核心组频率极值保留。",
+                  "进程尚未启动或已退出时，进程曲线会自然中断。", "", "## 结果线索", ""])
+    cpu = selected_processes(process_summary, "top_cpu", 1)
+    memory = selected_processes(process_summary, "top_memory", 1)
+    if cpu:
+        item = cpu[0]
+        lines.append(f"- CPU 峰值进程：{cell(item['name'])}，PID {item['pid']}，单核 {item['cpu_peak_core_pct']:.1f}%，时间 {item['cpu_peak_at']}。")
+    if memory:
+        item = memory[0]
+        lines.append(f"- 内存峰值进程：{cell(item['name'])}，PID {item['pid']}，RSS {item['rss_peak_kib'] / 1024:.1f} MiB，最大单次增长 {item['rss_growth_peak_kib'] / 1024:.1f} MiB。")
+    event_count, _ = events_for_report(source, limit=0)
+    lines.append(f"- 阈值事件：{event_count} 次。")
+    if process_summary is None:
+        lines.append("- 没有可用的进程诊断记录；不能据此判定没有高占用进程或激增事件。")
+    elif not event_count:
+        lines.append("- 未达到配置阈值；仍可查看完整曲线和进程排行。")
+    lines.extend(["", "能定位高占用程序及排查线索，不等同于已经证明函数级根因或内存泄漏；进程 RSS 含共享页，不能直接相加。", "",
+                  "全部原始 CSV、逐次诊断、事件证据和日志保存在 `data.zip`；大图为 `report.png`。"])
+    diagnosis = source / "diagnosis.md"
+    if diagnosis.is_file():
+        lines.extend(["", "---", "", diagnosis.read_text(encoding="utf-8").rstrip()])
+    temporary = destination.with_suffix(".md.tmp")
+    try:
+        temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def render_reports(session: Path, reason: str = "render-only", detailed_output: bool = False) -> dict:
@@ -1564,6 +1942,7 @@ def render_reports(session: Path, reason: str = "render-only", detailed_output: 
         if process_summary is not None:
             summary["process_diagnostics"] = process_summary
         summary["timeline_quality"] = draw_report(source, metadata, data, process_summary, session / "report.png")
+        write_session_summary(source, metadata, data, process_summary, summary["timeline_quality"], reason, session / "summary.md")
         write_json(source / "summary.json", summary)
         if source != session:
             # Replace only generated metadata; raw archived samples remain untouched.
@@ -1577,6 +1956,69 @@ def render_reports(session: Path, reason: str = "render-only", detailed_output: 
     return summary
 
 
+class WindowsPowerGuard:
+    def __init__(self):
+        self.kernel32 = None
+        self.previous_state = None
+        self.suspend_offset = None
+
+    def start(self, log):
+        if sys.platform != "win32":
+            return
+        import ctypes
+
+        self.ctypes = ctypes
+        try:
+            self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            self.kernel32.SetThreadExecutionState.argtypes = [ctypes.c_uint]
+            self.kernel32.SetThreadExecutionState.restype = ctypes.c_uint
+            previous = self.kernel32.SetThreadExecutionState(0x80000001)
+            if previous:
+                self.previous_state = previous
+                log("Windows automatic sleep prevented during monitoring; the display may turn off.")
+            else:
+                log("WARNING: Windows automatic-sleep prevention failed; keep the computer awake.")
+        except (OSError, AttributeError) as error:
+            self.kernel32 = None
+            log(f"WARNING: Windows power API unavailable: {error}; keep the computer awake.")
+            return
+        try:
+            self.kernel32.GetTickCount64.argtypes = []
+            self.kernel32.GetTickCount64.restype = ctypes.c_ulonglong
+            self.kernel32.QueryUnbiasedInterruptTime.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)]
+            self.kernel32.QueryUnbiasedInterruptTime.restype = ctypes.c_int
+            self.suspend_offset = self._offset()
+        except (OSError, AttributeError) as error:
+            log(f"WARNING: Windows resume detection unavailable: {error}; sampling-clock checks remain enabled.")
+
+    def _offset(self):
+        awake = self.ctypes.c_ulonglong()
+        if not self.kernel32.QueryUnbiasedInterruptTime(self.ctypes.byref(awake)):
+            raise OSError("QueryUnbiasedInterruptTime failed")
+        return self.kernel32.GetTickCount64() / 1000 - awake.value / 10000000
+
+    def resumed_seconds(self):
+        if self.suspend_offset is None:
+            return 0.0
+        try:
+            offset = self._offset()
+        except (OSError, AttributeError):
+            self.suspend_offset = None
+            return 0.0
+        delta = offset - self.suspend_offset
+        self.suspend_offset = offset
+        return delta if delta >= 1 else 0.0
+
+    def close(self):
+        if self.previous_state is not None:
+            previous, self.previous_state = self.previous_state, None
+            try:
+                if not self.kernel32.SetThreadExecutionState(previous | 0x80000000):
+                    print("WARNING: Windows sleep-request restoration failed.", file=sys.stderr)
+            except (OSError, AttributeError) as error:
+                print(f"WARNING: Could not restore Windows sleep request: {error}", file=sys.stderr)
+
+
 def monitor(args, password: str) -> int:
     import paramiko
     args._session_host_key = None
@@ -1587,6 +2029,12 @@ def monitor(args, password: str) -> int:
     output = None
     event_file = None
     recorder = None
+    frequency_reader = HardwareFrequencyReader(
+        getattr(args, "_sudo_password", os.environ.get("DEVICE_SUDO_PASSWORD", password)),
+        enabled=not getattr(args, "no_sudo_frequency", False),
+    )
+    power = WindowsPowerGuard()
+    last_row = None
     collection_segment = 0
     reason = "completed"
     exit_code = 0
@@ -1609,13 +2057,19 @@ def monitor(args, password: str) -> int:
 
     signal.signal(signal.SIGINT, interrupted)
     try:
+        power.start(log)
         log(f"Connecting to {args.user}@{args.host}:{args.port} ...")
         client = ssh_client(args, password)
         if stop.is_set():
             return 0
         snapshot_command = SNAPSHOT_COMMAND + ("" if args.system_only else SNAPSHOT_SUFFIX)
-        previous = parse_snapshot(remote_command(client, snapshot_command, args.timeout))
+        def read_snapshot():
+            snapshot = parse_snapshot(remote_command(client, snapshot_command, args.timeout))
+            frequency_reader.update(client, snapshot, args.timeout, log)
+            return snapshot
+        previous = read_snapshot()
         metadata = probe(client, args, previous)
+        metadata["frequency_sudo_enabled"] = frequency_reader.enabled
         args.output.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         session = args.output / f"{args.host.replace(':', '_')}_{stamp}"
@@ -1636,6 +2090,17 @@ def monitor(args, password: str) -> int:
         log(f"Device: {metadata['hostname']} | {metadata['os']} | {metadata['architecture']}")
         log(f"CPU: {metadata['cpu_model']} | {len(metadata['cores'])} logical cores")
         log(f"RAM: {metadata['memory_total_kib'] / (1024 * 1024):.2f} GiB")
+        temperature = previous.get("temperature", {})
+        if temperature.get("celsius") is not None:
+            log(f"CPU temperature: {temperature['celsius']:.2f} C | {temperature['source']}")
+        else:
+            log("CPU temperature unavailable; missing readings will be left blank, not recorded as zero.")
+        frequency = previous.get("frequency", {})
+        if frequency.get("mhz") is not None:
+            for reading in frequency["readings"]:
+                log(f"CPU frequency: {reading['policy']} | CPU {','.join(map(str, reading['cores']))} | {reading['mhz']:.2f} MHz | {reading['source']}")
+        else:
+            log("CPU frequency unavailable; missing readings will be left blank, not recorded as zero.")
         if recorder:
             coverage = previous["diagnostics"]["coverage"]
             log(f"Process coverage: {coverage['readable']}/{coverage['seen']} PIDs; readable I/O: {coverage['io_readable']}")
@@ -1646,16 +2111,27 @@ def monitor(args, password: str) -> int:
             if args.include_command_line:
                 log("WARNING: full process command lines will be saved in spike evidence and may contain secrets.")
         log(f"Results: {session.resolve()}")
-        log("Monitoring. Press Ctrl+C to stop and generate report.png + data.zip.")
+        log("Monitoring. Press Ctrl+C to stop and generate report.png + summary.md + data.zip.")
         while not stop.is_set():
             wait = max(0, min(next_sample, deadline) - time.monotonic())
             if stop.wait(wait):
                 reason = "Ctrl+C"
                 break
             try:
+                suspended = power.resumed_seconds()
+                if suspended:
+                    log(f"Windows resumed after {suspended:.1f} seconds; refreshing SSH and the CPU baseline.")
+                    if recorder:
+                        recorder.reset()
+                    if client is not None:
+                        client.close()
+                        client = None
                 if client is None:
                     client = ssh_client(args, password)
-                    previous = parse_snapshot(remote_command(client, snapshot_command, args.timeout))
+                    previous = read_snapshot()
+                    if power.resumed_seconds():
+                        raise RuntimeError("Windows resumed during baseline collection; stale reply discarded")
+                    last_row = None
                     collection_segment += 1
                     if recorder:
                         recorder.reset()
@@ -1665,8 +2141,12 @@ def monitor(args, password: str) -> int:
                         reason = "duration reached"
                         break
                     continue
-                current = parse_snapshot(remote_command(client, snapshot_command, args.timeout))
+                current = read_snapshot()
+                if power.resumed_seconds():
+                    raise RuntimeError("Windows resumed during collection; stale reply discarded")
                 row = sample_row(previous, current, time.monotonic() - start, metadata["cores"])
+                if row is not None and sampling_clock_gap(last_row, row):
+                    raise RuntimeError("Local/device sampling clocks disagree; stale reply discarded, baseline will be refreshed")
                 if row is None:
                     collection_segment += 1
                     log("CPU counter reset/reboot detected; baseline refreshed, sample skipped.")
@@ -1676,10 +2156,13 @@ def monitor(args, password: str) -> int:
                     row["collection_segment"] = collection_segment
                     writer.writerow(row)
                     output.flush()
+                    last_row = row
                     samples += 1
                     log(f"{row['timestamp']}  CPU {row['cpu_busy_pct']:6.2f}%  "
                         f"RAM {row['memory_used_pct']:6.2f}% "
-                        f"({row['memory_used_kib'] / 1048576:.2f}/{row['memory_total_kib'] / 1048576:.2f} GiB)")
+                        f"({row['memory_used_kib'] / 1048576:.2f}/{row['memory_total_kib'] / 1048576:.2f} GiB)  "
+                        + (f"TEMP {row['temperature_c']:.2f} C" if row['temperature_c'] != "" else "TEMP N/A")
+                        + (f"  FREQ {row['cpu_frequency_mhz']:.2f} MHz" if row['cpu_frequency_mhz'] != "" else "  FREQ N/A"))
                     if recorder:
                         recorder.record(previous, current, row,
                                         lambda command: remote_command(client, command, args.timeout), log)
@@ -1694,6 +2177,8 @@ def monitor(args, password: str) -> int:
             except (OSError, EOFError, paramiko.SSHException, RuntimeError, ValueError, KeyError) as error:
                 failures += 1
                 log(f"Read/connect failed ({failures}/{args.retries}): {error}")
+                if recorder:
+                    recorder.reset()
                 if client is not None:
                     client.close()
                     client = None
@@ -1734,13 +2219,18 @@ def monitor(args, password: str) -> int:
                 try:
                     render_reports(session, reason, getattr(args, "detailed_output", False))
                     print(f"Complete report: {session / 'report.png'}", flush=True)
+                    print(f"Session summary: {session / 'summary.md'}", flush=True)
                     if not getattr(args, "detailed_output", False):
                         print(f"Raw data: {session / 'data.zip'}", flush=True)
                 except Exception as error:
                     print(f"Report generation failed: {error}\nCSV retained at {session / 'samples.csv'}", file=sys.stderr)
                     exit_code = 1
         finally:
-            signal.signal(signal.SIGINT, old_handler)
+            frequency_reader.close()
+            try:
+                power.close()
+            finally:
+                signal.signal(signal.SIGINT, old_handler)
     return exit_code
 
 
@@ -1837,10 +2327,14 @@ def main(argv=None) -> int:
     parser.add_argument("--host-key-sha256", help="explicitly verified SHA256 host-key pin; leaves known_hosts unchanged")
     parser.add_argument("--strict-host-key", action="store_true", help="keep existing host-key verification; default: reset and trust the target key once per run")
     parser.add_argument("--render-only", type=Path, metavar="SESSION_DIR", help="regenerate the complete report from raw files or data.zip")
-    parser.add_argument("--detailed-output", action="store_true", help="keep raw CSV, JSON, logs and spike files unpacked; default: report.png + data.zip")
+    parser.add_argument("--detailed-output", action="store_true", help="keep raw CSV, JSON, logs and spike files unpacked; default: report.png + summary.md + data.zip")
+    parser.add_argument("--no-sudo-frequency", action="store_true", help="disable sudo reads of CPU hardware-frequency files")
+    parser.add_argument("--prompt-sudo-password", action="store_true", help="ask for a separate sudo password; default: DEVICE_SUDO_PASSWORD or the SSH password")
     add_arguments(parser)
     args = parser.parse_args(argv)
     validate_arguments(parser, args)
+    if args.no_sudo_frequency and args.prompt_sudo_password:
+        parser.error("prompt-sudo-password cannot be combined with no-sudo-frequency")
     if not 1 <= args.port <= 65535 or args.retries < 1:
         parser.error("port must be 1..65535; retries must be at least 1")
     if args.interval < 0.2:
@@ -1870,6 +2364,7 @@ def main(argv=None) -> int:
         try:
             render_reports(args.render_only, detailed_output=args.detailed_output)
             print(f"Complete report regenerated: {args.render_only.resolve() / 'report.png'}")
+            print(f"Session summary regenerated: {args.render_only.resolve() / 'summary.md'}")
             return 0
         except Exception as error:
             print(f"Could not regenerate reports: {error}", file=sys.stderr)
@@ -1878,6 +2373,13 @@ def main(argv=None) -> int:
     if password is None:
         try:
             password = getpass.getpass(f"SSH password for {args.user}@{args.host}: ")
+        except (KeyboardInterrupt, EOFError):
+            print("\nCancelled.")
+            return 130
+    args._sudo_password = os.environ.get("DEVICE_SUDO_PASSWORD", password)
+    if args.prompt_sudo_password:
+        try:
+            args._sudo_password = getpass.getpass(f"sudo password for {args.user}@{args.host}: ")
         except (KeyboardInterrupt, EOFError):
             print("\nCancelled.")
             return 130

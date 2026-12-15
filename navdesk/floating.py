@@ -7,8 +7,8 @@ import threading
 import webview
 
 from .api import exposed
+from . import APP_NAME
 from .config import DEFAULTS
-from .reports import SCRIPTS
 
 
 class FloatingWindow:
@@ -21,7 +21,7 @@ class FloatingWindow:
         self._configured = False
         self.visible = False
         self._widget = webview.create_window(
-            "二代测试工具 · 快捷挂件", url=str(desktop._bundle / "web" / "widget.html"),
+            f"{APP_NAME} · 快捷挂件", url=str(desktop._bundle / "web" / "widget.html"),
             js_api=FloatingApi(desktop, self), width=324, height=404, min_size=(324, 404),
             resizable=False, hidden=True, frameless=True, easy_drag=False, on_top=True,
             background_color="#ffffff",
@@ -136,7 +136,7 @@ class FloatingApi:
         return {"visible": True, "connection": data["connection"], "jobs": data["jobs"],
                 "screen": {key: value for key, value in data["screen"].items() if key != "preview"},
                 "monitor": {key: monitor.get(key) for key in ("status", "latest", "sample_count", "error")},
-                "settings": self._controller.settings(), "scripts": [{"id": key, "name": value["name"]} for key, value in SCRIPTS.items()],
+                "settings": self._controller.settings(), "scripts": self._desktop._scripts.snapshot(),
                 "closing": data["closing"]}
 
     @exposed

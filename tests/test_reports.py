@@ -232,6 +232,34 @@ class ReportWorkflowTests(unittest.TestCase):
         self.assertNotEqual(first["local_dir"], second["local_dir"])
         self.assertEqual(len(second["images"]), 2)
 
+    def test_script_upload_and_results_share_script_root_not_navigation_root(self):
+        self.settings.update(remote_scripts="/home/langyi/nav_test_tools", remote_output="/different/navigation/bags")
+        report = self.finish(self.run_script())
+        deployment = f"/home/langyi/nav_test_tools/navdesk_runs/{report['id']}"
+        self.assertIn(deployment + "/goal_accuracy_test.py", self.client.sftp.entries)
+        self.assertEqual(report["remote_dir"], deployment + "/results")
+        self.assertEqual(Path(report["local_dir"]), Path(self.settings["local_results"]) / report["id"] / "results")
+        self.assertFalse(any(name.startswith("/different/navigation/bags") for name in self.client.sftp.entries))
+        self.assertEqual(self.api._settings.value["remote_output"], "/different/navigation/bags")
+
+    def test_custom_script_root_with_spaces_is_quoted_and_results_are_collected(self):
+        self.settings["remote_scripts"] = "/tmp/test scripts"
+        report = self.finish(self.run_script())
+        self.assertTrue(report["remote_dir"].startswith("/tmp/test scripts/navdesk_runs/"))
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(len(report["images"]), 2)
+
+    def test_retry_uses_recorded_result_path_after_script_root_changes(self):
+        report = self.finish(self.run_script())
+        original_dir = report["remote_dir"]
+        self.api._settings.save(dict(self.settings, remote_scripts="/new/script/root"))
+        result = self.api.retry_report(report["id"])
+        self.assertTrue(result["ok"], result)
+        retried = self.finish(self.api._jobs[result["data"]["id"]])
+        self.assertEqual(retried["remote_dir"], original_dir)
+        self.assertEqual(retried["status"], "completed")
+        self.assertEqual(len(self.client.commands), 1)
+
     def test_cancel_preparation_while_transfer_slot_is_busy(self):
         self.api._transfer_lock.acquire()
         try:

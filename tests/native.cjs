@@ -21,9 +21,9 @@ const { spawn } = require("node:child_process");
   let fixture;
   try {
     await page.waitForFunction(() => typeof state !== "undefined" && state.ready, { timeout: 30000 });
-    assert.equal(await page.textContent(".version"), "V1.2.5");
-    assert.equal(await page.title(), "二代测试工具");
-    assert.equal(await page.textContent(".brand strong"), "二代测试工具");
+    assert.equal(await page.textContent(".version"), "V" + require("../package.json").version);
+    assert.equal(await page.title(), "ROS测试工具");
+    assert.equal(await page.textContent(".brand strong"), "ROS测试工具");
     await page.waitForFunction(() => {
       const image = document.querySelector(".brand-mark img");
       return image?.complete && image.naturalWidth > 0;

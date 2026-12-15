@@ -11,20 +11,25 @@ from pathlib import Path
 DEFAULTS = {
     "host": "", "port": 22, "username": "langyi", "auth": "password",
     "auto_update_host_key": True,
+    "remember_password": False,
     "private_key": "", "environment": "source /opt/ros/jazzy/setup.bash\nsource /opt/nerva_nav/install/setup.bash",
     "domain_id": "10", "label": "a2_nav", "remote_output": "/home/langyi/nmpcc_test_runs",
     "recording_nodes": "",
     "recording_topics": "/FollowPath/refiner_timing\n/controller_server/FollowPath/nmpcc_diagnostics",
+    "recording_mode": "builtin",
+    "recording_command": "ros2 run nav2_test_recorder record_nav2_test.sh --label {label} --output-dir {output} {obfuscated} --record-cloud {cloud}",
+    "recording_verify": False,
     "remote_scripts": "/home/langyi/nav_test_tools", "obfuscated": True, "record_cloud": True,
     "local_output": str(Path.home() / "Videos" / "NavTestDesk"), "fps": 30, "all_screens": False,
     "screen_resolution": "1080p", "screen_encoder": "auto", "screen_quality": "balanced", "screen_audio": False, "screen_cursor": True,
     "local_results": str(Path.home() / "Documents" / "NavTestDesk" / "Reports"), "script_duration": 0,
     "sync_screen": True,
     "monitor_interval": 1.0, "monitor_duration": 0.0, "monitor_processes": True,
+    "monitor_sudo_frequency": True,
     "monitor_cpu_high": 80.0, "monitor_memory_high": 85.0, "monitor_rss_jump": 128.0,
     "presets": [
-        {"id": "topics", "name": "查看 ROS 话题", "command": "ros2 topic list --no-daemon --spin-time 5", "environment": True},
-        {"id": "nodes", "name": "查看 ROS 节点", "command": "ros2 node list --no-daemon --spin-time 5", "environment": True},
+        {"id": "topics", "name": "查看 ROS 话题", "command": "ros2 topic list", "environment": True},
+        {"id": "nodes", "name": "查看 ROS 节点", "command": "ros2 node list", "environment": True},
         {"id": "disk", "name": "磁盘使用情况", "command": "df -h", "environment": False},
         {"id": "navigation", "name": "导航到点精度", "command": "python3 -u {scripts}/navigation/goal_accuracy_test.py --output-dir {output}/metrics", "environment": True},
         {"id": "cruise_goal", "name": "巡航到点精度", "command": "bash {scripts}/cruise/goal_accuracy.sh --output-dir {output}/metrics", "environment": True},
@@ -66,7 +71,7 @@ class Settings:
                 ):
                     self.value["environment"] = DEFAULTS["environment"]
                 for preset in self.value["presets"]:
-                    if (preset["id"], preset["command"]) in (("topics", "ros2 topic list"), ("nodes", "ros2 node list")):
+                    if (preset["id"], preset["command"]) in (("topics", "ros2 topic list --no-daemon --spin-time 5"), ("nodes", "ros2 node list --no-daemon --spin-time 5")):
                         preset["command"] = next(item["command"] for item in DEFAULTS["presets"] if item["id"] == preset["id"])
                 if self.value["recording_nodes"].strip().splitlines() == ["controller_server", "bt_navigator"]:
                     self.value["recording_nodes"] = ""
@@ -80,7 +85,7 @@ class Settings:
         for key in DEFAULTS:
             if key in values:
                 merged[key] = values[key]
-        for key in ("host", "username", "private_key", "environment", "domain_id", "label", "remote_output", "remote_scripts", "local_output", "local_results", "recording_nodes", "recording_topics"):
+        for key in ("host", "username", "private_key", "environment", "domain_id", "label", "remote_output", "remote_scripts", "local_output", "local_results", "recording_nodes", "recording_topics", "recording_mode", "recording_command"):
             if not isinstance(merged[key], str):
                 raise ValueError(f"{key} 必须是文本")
         merged["port"] = int(merged["port"])
@@ -110,9 +115,12 @@ class Settings:
             raise ValueError("录屏画质必须是省空间、均衡或高画质")
         if merged["auth"] not in ("password", "key", "agent"):
             raise ValueError("不支持的认证方式")
+        if merged["recording_mode"] not in ("builtin", "custom"):
+            raise ValueError("导航录制模式无效")
+        validate_command(merged["recording_command"])
         if merged["domain_id"] and (not merged["domain_id"].isdigit() or not 0 <= int(merged["domain_id"]) <= 232):
             raise ValueError("ROS_DOMAIN_ID 必须是 0 到 232，或留空")
-        for key in ("obfuscated", "record_cloud", "all_screens", "sync_screen", "screen_audio", "screen_cursor", "monitor_processes", "auto_update_host_key"):
+        for key in ("obfuscated", "record_cloud", "all_screens", "sync_screen", "screen_audio", "screen_cursor", "monitor_processes", "monitor_sudo_frequency", "auto_update_host_key", "remember_password", "recording_verify"):
             if not isinstance(merged[key], bool):
                 raise ValueError(f"{key} 必须是布尔值")
         if not isinstance(merged["presets"], list) or len(merged["presets"]) > 100:
@@ -146,12 +154,28 @@ def recorder_command(settings):
     label = settings["label"].strip()
     if not label or len(label) > 100 or not re.fullmatch(r"[A-Za-z0-9_.-]+", label):
         raise ValueError("录制标签只能包含字母、数字、下划线、点或短横线，最多 100 个字符")
+    if settings.get("recording_mode", "builtin") == "custom":
+        return expand_command(settings["recording_command"], {
+            "label": shlex.quote(label), "output": shlex.quote(remote_path(settings["remote_output"])),
+            "scripts": shlex.quote(remote_path(settings["remote_scripts"])), "domain": shlex.quote(settings["domain_id"]),
+            "cloud": "true" if settings["record_cloud"] else "false", "obfuscated": "--obfuscated-topics" if settings["obfuscated"] else ""})
     command = ["ros2", "run", "nav2_test_recorder", "record_nav2_test.sh", "--label", label,
                "--output-dir", remote_path(settings["remote_output"])]
     if settings["obfuscated"]:
         command.append("--obfuscated-topics")
     command.extend(["--record-cloud", "true" if settings["record_cloud"] else "false"])
     return shlex.join(command)
+
+
+def validate_command(command):
+    if not isinstance(command, str) or not command.strip() or "\x00" in command or len(command) > 20000:
+        raise ValueError("命令须为非空文本，不能包含空字符，最多 20000 字符")
+
+
+def expand_command(command, replacements):
+    validate_command(command)
+    pattern = r"(?<!\$)\{(" + "|".join(re.escape(key) for key in replacements) + r")\}"
+    return re.sub(pattern, lambda match: replacements[match.group(1)], command.replace("\r\n", "\n").strip())
 
 
 def recording_requirements(settings):
@@ -175,16 +199,28 @@ def checked_recorder_command(settings, helper, state):
         for name in requirements[key]:
             preflight.extend([option, name])
     # A caught SIGINT must let Bash reach verification without sending another signal.
+    command = recorder_command(settings)
+    if settings.get("recording_mode") == "custom":
+        command = "(\n" + command + "\n)"
     return "\n".join([shlex.join(preflight), "trap ':' INT", "record_status=0", "verify_status=0",
-                      recorder_command(settings) + " || record_status=$?",
+                      command + " || record_status=$?",
                       shlex.join(["python3", "-u", helper, "verify", "--state", state]) + " || verify_status=$?",
                       'if [ "$verify_status" -ne 0 ]; then exit "$verify_status"; fi', 'exit "$record_status"'])
 
 
-def shell_command(command, settings, use_environment=True):
+def shell_command(command, settings, use_environment=True, protect_interrupt=False, exit_status_path=None):
     if not isinstance(command, str) or not command.strip() or "\x00" in command:
         raise ValueError("命令不能为空或包含空字符")
     lines = ["set -e"]
+    if protect_interrupt:
+        # Catch, rather than ignore, SIGINT so child scripts still receive it.
+        lines.append("trap ':' INT")
+    if exit_status_path:
+        path = remote_path(exit_status_path)
+        temporary = shlex.quote(path + ".tmp")
+        target = shlex.quote(path)
+        finish = "navdesk_exit_status=$?; trap - EXIT; " + f"printf '%s\\n' \"$navdesk_exit_status\" > {temporary} && mv -- {temporary} {target} || :; " + 'exit "$navdesk_exit_status"'
+        lines.append("trap " + shlex.quote(finish) + " EXIT")
     if use_environment:
         lines.append(settings["environment"])
         if settings["domain_id"]:
@@ -192,7 +228,7 @@ def shell_command(command, settings, use_environment=True):
     lines.append(command)
     payload = shlex.quote("\n".join(lines))
     if not use_environment:
-        return "bash -lc " + payload
+        return ("exec " if protect_interrupt else "") + "bash -lc " + payload
     # Load terminal startup files, then replace the login shell before enabling
     # errexit: a failing .bash_logout must not overwrite the command's exit code.
     bootstrap = "set +m\nexec bash -c " + payload

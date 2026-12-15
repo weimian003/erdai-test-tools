@@ -32,7 +32,7 @@ class Server(paramiko.ServerInterface):
         return True
 
 
-def serve(connection, key):
+def serve(connection, key, frequency_source):
     transport = paramiko.Transport(connection)
     server = Server()
     tick = 0
@@ -51,7 +51,10 @@ def serve(connection, key):
                 output = "===MONITOR:hostname===\nfixture-device\n===MONITOR:os_release===\nPRETTY_NAME=\"Linux Fixture (simulated)\"\n===MONITOR:cpuinfo===\nmodel name: QA simulated CPU\n===MONITOR:architecture===\nx86_64\n===MONITOR:clock_ticks===\n100\n===MONITOR:page_size===\n4096\n"
             elif command.startswith(engine.SNAPSHOT_COMMAND):
                 output = fixture_text(tick)
+                output = output.replace("cpuinfo_cur_freq", frequency_source)
                 tick += 1
+            elif command.startswith("sudo -S -p '' -- /bin/cat -- "):
+                output = "1700000\n"
             else:
                 output = ""
             channel.sendall(output.encode())
@@ -66,6 +69,7 @@ def serve(connection, key):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--frequency-source", choices=("cpuinfo_cur_freq", "scaling_cur_freq"), default="cpuinfo_cur_freq")
     args = parser.parse_args()
     key = paramiko.RSAKey.generate(2048)
     with socket.socket() as listener:
@@ -75,7 +79,7 @@ def main():
         print(json.dumps({"port": listener.getsockname()[1], "fingerprint": engine.fingerprint(key)}), flush=True)
         while True:
             connection, _ = listener.accept()
-            threading.Thread(target=serve, args=(connection, key), daemon=True).start()
+            threading.Thread(target=serve, args=(connection, key, args.frequency_source), daemon=True).start()
 
 
 if __name__ == "__main__":

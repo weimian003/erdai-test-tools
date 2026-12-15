@@ -80,7 +80,7 @@ class RecordingCheckTests(unittest.TestCase):
             original = config.path.read_bytes()
             loaded = Settings(config.directory)
             self.assertEqual(loaded.value["environment"], DEFAULTS["environment"])
-            self.assertIn("--no-daemon", loaded.value["presets"][0]["command"])
+            self.assertEqual(loaded.value["presets"][0]["command"], "ros2 node list")
             self.assertEqual(loaded.value["presets"][0]["name"], "Custom name")
             self.assertEqual(loaded.value["presets"][1]["command"], "ros2 topic list -t")
             self.assertEqual(config.path.read_bytes(), original)

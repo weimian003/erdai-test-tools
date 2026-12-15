@@ -1,0 +1,48 @@
+.terminal-section{padding-top:12px}
+.file-row-actions{display:flex;justify-content:flex-end;gap:4px}
+.file-row-actions .icon-button{width:30px;height:30px}
+.file-table th:last-child{width:78px}
+.file-row-actions .stop-button svg,#delete-selected svg{fill:none}
+#delete-selected{width:31px;height:31px}
+.recording-mode-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.recording-mode-row select{width:150px;height:34px;font-size:12px}
+.recording-mode-row .icon-button{width:30px;height:30px}
+.recording-mode-row .check-label{font-size:11px;margin-left:auto}
+.script-source{min-height:23px;overflow-wrap:anywhere;padding:2px 0 7px}
+#test-script-dialog,#recording-command-dialog{width:620px;max-height:calc(100vh - 32px);overflow:auto}
+#test-script-file{font-size:11px}
+@media(max-width:580px){.script-run-form .toolbar{gap:3px}.script-run-form .toolbar .button{padding:0 9px}.script-run-form .toolbar .icon-button{width:28px}.recording-mode-row .check-label{margin-left:0}}
+.connection-form .remember-password{margin-top:12px;font-size:11px;grid-column:1/-1}
+.terminal-launch{flex-wrap:wrap;justify-content:flex-end}
+.terminal-panel{display:flex;flex-direction:column;border:1px solid #333b42;border-radius:4px;overflow:hidden;background:#191d21;color:#e3e9e5;min-width:0}
+.terminal-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:46px;padding:6px 10px;background:#252b30;border-bottom:1px solid #353d44;flex-wrap:wrap}
+.terminal-identity{display:flex;align-items:center;gap:12px;min-width:0;flex:1;font:11px Consolas,"Microsoft YaHei",monospace;overflow-wrap:anywhere}
+#terminal-status{font:10px "Segoe UI","Microsoft YaHei",sans-serif;color:#aeb6bf;white-space:nowrap}
+#terminal-status.online{color:#70d6a0}
+.terminal-toolbar .toolbar{gap:3px;flex-shrink:0}
+.terminal-toolbar .icon-button{height:30px;width:30px;color:#b7c1c9}
+.terminal-toolbar .icon-button:hover:not(:disabled){background:#37444c;color:#eff5f2;border-color:#556770}
+.terminal-toolbar select{height:28px;width:66px;padding:3px 5px;background:#191d21;border-color:#48525c;color:#dce5df;font-size:11px}
+.terminal-toolbar svg{width:15px;height:15px}
+#terminal-interrupt{color:#ef797d}
+.terminal-body{height:400px;min-height:240px;padding:12px 10px 8px;overflow:hidden;min-width:0}
+#terminal-host{height:100%;width:100%;min-width:0}
+#terminal-host .xterm{height:100%}
+#terminal-host .xterm-helper-textarea{width:1px;height:1px;padding:0;border:0;outline:0;resize:none;min-width:0}
+#terminal-empty{height:100%;display:flex;align-items:center;justify-content:center;gap:12px;color:#83939e;font:13px Consolas,monospace}
+#terminal-empty svg{width:28px;height:28px}
+.terminal-footer{display:flex;justify-content:space-between;align-items:center;height:25px;padding:0 12px;border-top:1px solid #30383e;color:#8d9ca4;font:10px Consolas,monospace}
+.terminal-panel.expanded{position:fixed;inset:16px;z-index:80;border-color:#5d6d76;box-shadow:0 8px 45px #0008}
+.terminal-panel.expanded .terminal-body{height:auto;flex:1;min-height:0}
+body.terminal-expanded{overflow:hidden}
+.about-section{padding:12px 0 24px;border-bottom:1px solid var(--line)}
+.about-product{display:flex;align-items:center;gap:14px;padding:10px 0 18px}
+.about-product img{object-fit:contain;flex-shrink:0}
+.about-product strong{font-size:17px;font-weight:600}
+.about-product div div{display:flex;gap:14px;margin-top:8px;color:#7a8881;font-size:12px}
+.about-details{display:grid;grid-template-columns:95px minmax(0,1fr);gap:13px 18px;margin:0;font-size:12px;line-height:1.7}
+.about-details dt{color:#7a8881}.about-details dd{margin:0;overflow-wrap:anywhere;color:#465b50}
+.about-details a{color:#3e78ad;text-decoration:none;display:inline-flex;align-items:center;gap:6px}
+.about-details a:hover{text-decoration:underline}.about-details a svg{width:13px;height:13px}
+@media(max-width:850px){.terminal-toolbar{padding:6px}.terminal-identity{flex-basis:100%}.terminal-body{height:360px}}
+@media(max-width:580px){.terminal-body{height:320px;padding:8px 5px}.terminal-toolbar .toolbar{gap:2px}.terminal-panel.expanded{inset:6px}.about-details{grid-template-columns:75px minmax(0,1fr);gap:11px}}

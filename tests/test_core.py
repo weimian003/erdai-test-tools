@@ -17,6 +17,7 @@ import cv2
 import paramiko
 from PIL import Image, ImageDraw
 
+from navdesk import APP_NAME, VERSION
 from navdesk.api import DesktopApi
 from navdesk.config import DEFAULTS, Settings, preset_command, recorder_command, remote_path, shell_command
 from navdesk.screen import ScreenRecorder, output_dimensions
@@ -390,6 +391,23 @@ class ScreenTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_renamed_app_reuses_saved_settings_and_reports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = DesktopApi(directory)
+            self.assertTrue(first.save_settings({"host": "192.0.2.10", "label": "existing_run"})["ok"])
+            first._reports.create({"id": "existing-report", "name": "Existing report", "local_dir": directory,
+                                   "status": "completed", "images": []})
+            reopened = DesktopApi(directory)
+            response = reopened.bootstrap()
+            self.assertTrue(response["ok"])
+            self.assertEqual(response["data"]["about"]["name"], "ROS测试工具")
+            self.assertEqual(response["data"]["about"]["version"], VERSION)
+            self.assertEqual(response["data"]["config_dir"], str(Path(directory)))
+            self.assertEqual(response["data"]["settings"]["label"], "existing_run")
+            self.assertEqual(response["data"]["settings"]["host"], "192.0.2.10")
+            self.assertEqual(reopened._reports.get("existing-report")["name"], "Existing report")
+            self.assertEqual(reopened._events[0]["text"], APP_NAME + "已就绪")
+
     def test_script_commands_respect_explicit_domain_and_environment_mode(self):
         with tempfile.TemporaryDirectory() as directory:
             api = DesktopApi(directory)
@@ -423,11 +441,52 @@ class ApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             api = DesktopApi(directory)
             job = api._new_job("live recorder", "recorder")
-            job["status"] = "running"
-            for source in (DEFAULTS["remote_output"], DEFAULTS["remote_output"] + "/active", "/home/langyi"):
+            job.update(status="running", remote_output=DEFAULTS["remote_output"])
+            for source in (DEFAULTS["remote_output"], DEFAULTS["remote_output"] + "/active", "/home/langyi", "/",
+                           "/home/./langyi/nmpcc_test_runs", "/tmp/../home/langyi/nmpcc_test_runs",
+                           "//home/langyi/nmpcc_test_runs"):
                 response = api.download_path(source, directory)
                 self.assertFalse(response["ok"])
                 self.assertIn("先停止", response["error"])
+
+    def test_download_uses_recording_output_snapshot_after_settings_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopApi(directory)
+            settings = dict(DEFAULTS, recording_mode="custom", recording_command="echo fixture",
+                            remote_output="/recordings/live", sync_screen=False)
+            with patch.object(api, "_require_client", return_value=object()), patch("navdesk.api.threading.Thread"):
+                result = api.start_recording(settings)
+            self.assertTrue(result["ok"], result)
+            job = api._jobs[result["data"]["id"]]
+            self.assertEqual(job["remote_output"], settings["remote_output"])
+            self.assertTrue(api.save_settings({"remote_output": "/recordings/next"})["ok"])
+            with patch.object(api, "_start_transfer", return_value={}) as start:
+                for status in ("queued", "running", "stopping"):
+                    job["status"] = status
+                    for source in ("/recordings/live", "/recordings/live/bag", "/recordings"):
+                        with self.subTest(status=status, source=source):
+                            response = api.download_path(source, directory)
+                            self.assertFalse(response["ok"], response)
+                            self.assertIn("先停止", response["error"])
+                start.assert_not_called()
+                for source in ("/recordings/next", "/recordings/live-old"):
+                    self.assertTrue(api.download_path(source, directory)["ok"])
+                job["status"] = "stopped"
+                self.assertTrue(api.download_path("/recordings/live", directory)["ok"])
+                self.assertEqual(start.call_count, 3)
+
+    def test_download_blocks_all_paths_when_recording_output_is_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            api = DesktopApi(directory)
+            job = api._new_job("live recorder", "recorder")
+            job.update(status="running", remote_output="/")
+            with patch.object(api, "_start_transfer", return_value={}) as start:
+                for source in ("/", "/tmp", "/home/langyi"):
+                    with self.subTest(source=source):
+                        response = api.download_path(source, directory)
+                        self.assertFalse(response["ok"], response)
+                        self.assertIn("先停止", response["error"])
+                start.assert_not_called()
 
     def test_refuse_operations_when_disconnected(self):
         with tempfile.TemporaryDirectory() as directory:

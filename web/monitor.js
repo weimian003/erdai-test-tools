@@ -11,14 +11,14 @@ function renderMonitorControls() {
   const job = state.jobs.find((item) => item.kind === "monitor" && active(item));
   $("start-monitor").disabled = !state.ready || state.connection.status !== "connected" || !!job || state.actions.has("start-monitor");
   $("stop-monitor").disabled = !canStop(job) || state.actions.has("stop-monitor");
-  ["monitor_interval", "monitor-duration-mode", "monitor_duration", "monitor_processes", "monitor_cpu_high", "monitor_memory_high", "monitor_rss_jump"].forEach((id) => { $(id).disabled = !!job || state.actions.has("start-monitor"); });
+  ["monitor_interval", "monitor-duration-mode", "monitor_duration", "monitor_processes", "monitor_sudo_frequency", "monitor_cpu_high", "monitor_memory_high", "monitor_rss_jump"].forEach((id) => { $(id).disabled = !!job || state.actions.has("start-monitor"); });
   const report = monitorReport(); const image = !!report?.images?.length;
-  $("monitor-report-run").disabled = !state.reports.some((item) => item.kind === "monitor");
+  $("monitor-report-run").disabled = !state.reports.some((item) => item.kind === "monitor" && visibleReport(item));
   $("monitor-report-view").disabled = !image;
   $("monitor-report-folder").disabled = !report || report.local_available === false || !["completed", "partial"].includes(report.status);
   ["monitor-report-zoom-in", "monitor-report-zoom-out", "monitor-report-fit"].forEach((id) => { $(id).disabled = !image || $("monitor-report-image").hidden; });
 }
-function plotMonitor(id, series) {
+function plotMonitor(id, series, maximum = 100, unit = "%") {
   const canvas = $(id); const width = canvas.clientWidth;
   if (!width) return;
   const height = canvas.clientHeight; const dpr = Math.min(devicePixelRatio || 1, 2);
@@ -26,9 +26,9 @@ function plotMonitor(id, series) {
   const ctx = canvas.getContext("2d"); ctx.scale(dpr, dpr);
   const left = 38, top = 12, right = width - 12, bottom = height - 28;
   ctx.font = '10px "Segoe UI",sans-serif'; ctx.strokeStyle = "#e5ebe7"; ctx.fillStyle = "#8b9990";
-  for (const percent of [0, 50, 100]) {
-    const y = bottom - percent / 100 * (bottom - top);
-    ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke(); ctx.fillText(percent + "%", 0, y + 3);
+  for (const value of [0, maximum / 2, maximum]) {
+    const y = bottom - value / maximum * (bottom - top);
+    ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke(); ctx.fillText(value + unit, 0, y + 3);
   }
   const rows = state.monitor?.history || [];
   if (!rows.length) { ctx.fillText("等待有效样本", left + 8, top + 30); return; }
@@ -41,7 +41,7 @@ function plotMonitor(id, series) {
       const value = get(row);
       if (!Number.isFinite(value)) { drawing = false; continue; }
       const x = left + (row.elapsed_seconds - first) / Math.max(1, last - first) * (right - left);
-      const y = bottom - Math.max(0, Math.min(100, value)) / 100 * (bottom - top);
+      const y = bottom - Math.max(0, Math.min(maximum, value)) / maximum * (bottom - top);
       if (!drawing || row.collection_segment !== segment) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       drawing = true; segment = row.collection_segment;
       if (rows.length === 1) { ctx.fillRect(x - 2, y - 2, 4, 4); }
@@ -82,6 +82,16 @@ function renderMonitor() {
   $("monitor-memory-size").textContent = row ? `${fixed(row.memory_used_kib / 1048576)} / ${fixed(row.memory_total_kib / 1048576)} GiB` : "--";
   $("monitor-swap").textContent = row ? row.swap_total_kib ? fixed(row.swap_used_kib / row.swap_total_kib * 100, "%") : "未配置" : "--";
   $("monitor-swap-size").textContent = row ? `${fixed(row.swap_used_kib / 1048576)} / ${fixed(row.swap_total_kib / 1048576)} GiB` : "--";
+  $("monitor-temperature").textContent = fixed(row?.temperature_c, " °C");
+  $("monitor-temperature-source").textContent = Number.isFinite(row?.temperature_c) ? "CPU 传感器" : "无传感器数据";
+  $("monitor-temperature-source").title = row?.temperature_source || "";
+  $("monitor-frequency").textContent = fixed(row?.cpu_frequency_mhz, " MHz");
+  let frequencies = [];
+  try { frequencies = JSON.parse(row?.frequency_readings || "[]"); } catch { /* Legacy reports may not have frequency data. */ }
+  if (!Array.isArray(frequencies)) frequencies = [];
+  const hardware = frequencies.filter((item) => item?.source === "cpuinfo_cur_freq").length;
+  $("monitor-frequency-source").textContent = frequencies.length ? `${frequencies.length} 核心组 · ${hardware === frequencies.length ? "硬件接口" : hardware ? "混合接口" : "驱动请求频率"}` : "无频率数据";
+  $("monitor-frequency-source").title = frequencies.map((item) => `${item?.policy}: ${fixed(item?.mhz, " MHz")} · ${item?.source || ""}`).join("\n");
   $("monitor-samples").textContent = monitor.sample_count || 0;
   $("monitor-sample-time").textContent = row ? new Date(row.timestamp).toLocaleTimeString("zh-CN", { hour12: false }) : "等待首个有效样本";
   $("monitor-spikes").textContent = `${monitor.spikes || 0} 次事件`;
@@ -89,7 +99,10 @@ function renderMonitor() {
   $("monitor-process-table").innerHTML = processes.length ? processes.map((process) => `<tr><td><span>${esc(process.name)}</span><small>PID ${esc(process.pid)}</small></td><td>${fixed(process.cpu_core_pct)}</td><td>${fixed(process.rss_mib)}</td><td>${esc(process.threads)}</td></tr>`).join("") : '<tr><td colspan="4" class="file-empty">暂无进程样本</td></tr>';
   plotMonitor("monitor-cpu-chart", [{ get: (item) => item.cpu_busy_pct, color: "#16805c" }, { get: (item) => item.cpu_iowait_pct, color: "#cb8b32" }]);
   plotMonitor("monitor-memory-chart", [{ get: (item) => item.memory_used_pct, color: "#397cb6" }, { get: (item) => item.swap_total_kib ? item.swap_used_kib / item.swap_total_kib * 100 : null, color: "#c85b68" }]);
-  const reports = state.reports.filter((report) => report.kind === "monitor");
+  plotMonitor("monitor-temperature-chart", [{ get: (item) => item.temperature_c, color: "#c85b68" }], 100, "°C");
+  const peakFrequency = (monitor.history || []).reduce((peak, item) => Number.isFinite(item.cpu_frequency_mhz) ? Math.max(peak, item.cpu_frequency_mhz) : peak, 0);
+  plotMonitor("monitor-frequency-chart", [{ get: (item) => item.cpu_frequency_mhz, color: "#397cb6" }], Math.max(1000, Math.ceil(peakFrequency / 1000) * 1000), "");
+  const reports = state.reports.filter((report) => report.kind === "monitor" && visibleReport(report));
   if (!reports.some((report) => report.id === monitorUI.reportId)) monitorUI.reportId = reports[0]?.id || null;
   const selector = $("monitor-report-run");
   const signature = JSON.stringify(reports.map((report) => [report.id, report.status]));
@@ -99,7 +112,7 @@ function renderMonitor() {
   }
   if (monitorUI.reportId) selector.value = monitorUI.reportId;
   const report = monitorReport();
-  $("monitor-report-state").textContent = report?.error || reportAvailabilityText(report) || (report?.images?.length ? "report.png · data.zip" : report?.status === "exporting" ? "正在本机生成报告" : "");
+  $("monitor-report-state").textContent = report?.error || reportAvailabilityText(report) || (report?.images?.length ? "report.png · summary.md · data.zip" : report?.status === "exporting" ? "正在本机生成报告" : "");
   $("monitor-report-state").classList.toggle("error", !!report?.error);
   if (report?.images?.length) {
     const key = `${report.id}:${report.local_dir}:${report.images[0]}`;

@@ -40,6 +40,8 @@ async function mock() {
     await page.addInitScript(mock);
     await page.goto(pathToFileURL(path.resolve(__dirname, "../web/widget.html")).href);
     await page.waitForFunction(() => widget.data);
+    assert.equal(await page.title(), "ROS测试工具 · 快捷挂件");
+    assert.equal(await page.textContent(".widget-brand strong"), "ROS测试工具");
     assert(await page.locator("#navigation").isDisabled());
     assert(await page.locator("#monitor").isDisabled());
     assert(await page.locator("#screen").isEnabled());

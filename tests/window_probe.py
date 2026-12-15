@@ -65,7 +65,7 @@ def main():
             return True
         title = ctypes.create_unicode_buffer(256)
         user.GetWindowTextW(handle, title, len(title))
-        if title.value not in ("二代测试工具", "二代测试工具 · 快捷挂件"):
+        if title.value not in ("ROS测试工具", "ROS测试工具 · 快捷挂件"):
             return True
         rectangle = wintypes.RECT()
         user.GetWindowRect(handle, ctypes.byref(rectangle))
@@ -77,7 +77,7 @@ def main():
 
     user.EnumWindows(visit, 0)
     if args.action != "snapshot":
-        title = "二代测试工具 · 快捷挂件" if args.action == "close-widget" else "二代测试工具"
+        title = "ROS测试工具 · 快捷挂件" if args.action == "close-widget" else "ROS测试工具"
         target = next((window for window in windows if window["title"] == title), None)
         if target is None:
             raise RuntimeError("The requested QA-owned window does not exist")
